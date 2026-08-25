@@ -2,10 +2,20 @@ import pytest
 import torch
 
 from .fixed_point_helpers import (
+    ACC_MODE_FLOAT,
+    GRID_GEMM_FRAC,
+    GRID_INT_BITS,
     gemm_fxp_test,
     requires_cuda,
     skip_if_dtype_unsupported,
 )
+
+# Both accumulator arms as (fxp_int_bits, fxp_frac_bits, fxp_acc_mode). The
+# invariance properties must hold identically for int and fp32-grid sums.
+_ACC_ARMS = [
+    pytest.param(32, 16, 0, id="int32"),
+    pytest.param(GRID_INT_BITS, GRID_GEMM_FRAC, ACC_MODE_FLOAT, id="grid"),
+]
 
 
 @requires_cuda
@@ -142,13 +152,20 @@ def test_gemm_native_dtype_scalar_fallback(dtype):
 
 
 @requires_cuda
-def test_gemm_deterministic_across_runs():
+@pytest.mark.parametrize("int_bits,frac_bits,acc_mode", _ACC_ARMS)
+def test_gemm_deterministic_across_runs(int_bits, frac_bits, acc_mode):
     skip_if_dtype_unsupported(torch.float32)
     g = torch.Generator(device="cuda").manual_seed(77)
     a = torch.randn((8, 32), device="cuda", dtype=torch.float32, generator=g)
     b = torch.randn((32, 8), device="cuda", dtype=torch.float32, generator=g)
 
-    results = [gemm_fxp_test(a, b) for _ in range(5)]
+    results = [
+        gemm_fxp_test(
+            a, b, fxp_int_bits=int_bits, fxp_frac_bits=frac_bits,
+            fxp_acc_mode=acc_mode,
+        )
+        for _ in range(5)
+    ]
     for r in results[1:]:
         assert torch.equal(results[0], r)
 
@@ -213,7 +230,8 @@ def test_gemm_large_shape():
 
 @requires_cuda
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_gemm_ktile_permutation_invariance(dtype):
+@pytest.mark.parametrize("int_bits,frac_bits,acc_mode", _ACC_ARMS)
+def test_gemm_ktile_permutation_invariance(dtype, int_bits, frac_bits, acc_mode):
     # Permuting whole K-tiles is bit-exact. Per-element permutation is not.
     skip_if_dtype_unsupported(dtype)
     g = torch.Generator(device="cuda").manual_seed(123)
@@ -234,8 +252,11 @@ def test_gemm_ktile_permutation_invariance(dtype):
     a_perm = a[:, perm]
     b_perm = b[perm, :]
 
-    c_orig = gemm_fxp_test(a, b)
-    c_perm = gemm_fxp_test(a_perm, b_perm)
+    kw = dict(
+        fxp_int_bits=int_bits, fxp_frac_bits=frac_bits, fxp_acc_mode=acc_mode
+    )
+    c_orig = gemm_fxp_test(a, b, **kw)
+    c_perm = gemm_fxp_test(a_perm, b_perm, **kw)
 
     assert torch.equal(
         c_orig, c_perm
@@ -244,7 +265,8 @@ def test_gemm_ktile_permutation_invariance(dtype):
 
 @requires_cuda
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_gemm_batch_size_invariance(dtype):
+@pytest.mark.parametrize("int_bits,frac_bits,acc_mode", _ACC_ARMS)
+def test_gemm_batch_size_invariance(dtype, int_bits, frac_bits, acc_mode):
     # The whole point of fxp: c[m, :] is identical no matter the batch size.
     skip_if_dtype_unsupported(dtype)
     g = torch.Generator(device="cuda").manual_seed(2026)
@@ -253,8 +275,11 @@ def test_gemm_batch_size_invariance(dtype):
     a_full = torch.randn((128, K), device="cuda", dtype=dtype, generator=g)
     b = torch.randn((K, N), device="cuda", dtype=dtype, generator=g)
 
+    kw = dict(
+        fxp_int_bits=int_bits, fxp_frac_bits=frac_bits, fxp_acc_mode=acc_mode
+    )
     rows = [0, 3, 17, 64, 127]
-    refs = {m: gemm_fxp_test(a_full[m:m + 1], b)[0] for m in rows}
+    refs = {m: gemm_fxp_test(a_full[m:m + 1], b, **kw)[0] for m in rows}
 
     for batch in (1, 4, 16, 128):
         for m in rows:
@@ -262,7 +287,7 @@ def test_gemm_batch_size_invariance(dtype):
                 continue
             sub = a_full[:batch].clone()
             sub[m] = a_full[m]
-            out = gemm_fxp_test(sub, b)
+            out = gemm_fxp_test(sub, b, **kw)
             assert torch.equal(out[m], refs[m]), (
                 f"row {m} differs at batch={batch}, dtype={dtype}: "
                 f"max diff = {(out[m] - refs[m]).abs().max().item()}"
@@ -285,3 +310,98 @@ def test_gemm_parametrized_int_bits(int_bits):
     assert torch.allclose(got, ref, atol=5e-2, rtol=5e-2), (
         f"max error = {(got - ref).abs().max().item()} at int_bits={int_bits}"
     )
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_gemm_grid_accuracy_analytic_bound(dtype):
+    # One RNE event per K-tile, each at most half a grid step (2^-f real), plus
+    # the input dtype's own tolerance.
+    skip_if_dtype_unsupported(dtype)
+    from fxpr_vllm._triton.gemm import _BLOCK_K_BY_DTYPE
+
+    M, N, K = 16, 32, 512
+    g = torch.Generator(device="cuda").manual_seed(9)
+    a_f32 = torch.randn((M, K), device="cuda", dtype=torch.float32, generator=g) * 0.5
+    b_f32 = torch.randn((K, N), device="cuda", dtype=torch.float32, generator=g) * 0.5
+    a, b = a_f32.to(dtype), b_f32.to(dtype)
+
+    got = gemm_fxp_test(
+        a, b, fxp_int_bits=GRID_INT_BITS, fxp_frac_bits=GRID_GEMM_FRAC,
+        fxp_acc_mode=ACC_MODE_FLOAT,
+    )
+    ref = torch.matmul(a.to(torch.float32), b.to(torch.float32))
+
+    n_ktiles = -(-K // _BLOCK_K_BY_DTYPE[dtype])
+    grid_atol = n_ktiles * 2.0 ** -(GRID_GEMM_FRAC + 1)
+    dtype_atol, dtype_rtol = _DTYPE_TOL[dtype]
+    assert torch.allclose(
+        got.to(torch.float32), ref, atol=grid_atol + dtype_atol, rtol=dtype_rtol
+    ), f"max error = {(got.to(torch.float32) - ref).abs().max().item()} ({dtype})"
+
+
+@requires_cuda
+@pytest.mark.parametrize("int_bits,frac_bits,acc_mode", _ACC_ARMS)
+def test_gemm_splitk_vs_persistent_bit_equal(int_bits, frac_bits, acc_mode):
+    # The headline grid property: fp32 atomic adds of grid values are exact, so
+    # the forced split path must bit-match the persistent path (as int does).
+    dtype = torch.float16
+    skip_if_dtype_unsupported(dtype)
+    from fxpr_vllm._triton import gemm
+
+    g = torch.Generator(device="cuda").manual_seed(31)
+    a = torch.randn((8, 512), device="cuda", dtype=dtype, generator=g) * 0.5
+    b = torch.randn((512, 64), device="cuda", dtype=dtype, generator=g) * 0.5
+
+    kw = dict(
+        fxp_int_bits=int_bits, fxp_frac_bits=frac_bits, fxp_acc_mode=acc_mode
+    )
+    try:
+        gemm._SPLITK_FORCE = 1
+        c_persistent = gemm_fxp_test(a, b, **kw)
+        gemm._SPLITK_FORCE = 2
+        c_split = gemm_fxp_test(a, b, **kw)
+    finally:
+        gemm._SPLITK_FORCE = None
+
+    assert torch.equal(c_persistent, c_split), (
+        f"split-K diverged from persistent (acc_mode={acc_mode}): "
+        f"max diff = {(c_persistent - c_split).abs().max().item()}"
+    )
+
+
+@requires_cuda
+def test_gemm_grid_saturation_is_deterministic():
+    # A per-K-tile partial past the +-2^(22-f) budget clamps (deterministically)
+    # instead of producing NaN/garbage, on both the persistent and split paths.
+    dtype = torch.float16
+    skip_if_dtype_unsupported(dtype)
+    from fxpr_vllm._triton import gemm
+    from fxpr_vllm._triton.gemm import _BLOCK_K_BY_DTYPE
+
+    block_k = _BLOCK_K_BY_DTYPE[dtype]
+    K = 2 * block_k
+    # Each K-tile partial is block_k * 64 * 4 = 2^15 > 2^(22-8) = 2^14, so each
+    # tile clamps to exactly 2^14 and the two tiles sum to exactly 2^15.
+    a = torch.full((4, K), 64.0, device="cuda", dtype=dtype)
+    b = torch.full((K, 8), 4.0, device="cuda", dtype=dtype)
+    expected = torch.full(
+        (4, 8), float(2 ** 15), device="cuda", dtype=dtype
+    )
+
+    kw = dict(
+        fxp_int_bits=GRID_INT_BITS, fxp_frac_bits=GRID_GEMM_FRAC,
+        fxp_acc_mode=ACC_MODE_FLOAT,
+    )
+    try:
+        for force in (1, 2):
+            gemm._SPLITK_FORCE = force
+            outs = [gemm_fxp_test(a, b, **kw) for _ in range(3)]
+            for o in outs:
+                assert torch.isfinite(o.float()).all()
+                assert torch.equal(o, expected), (
+                    f"force={force}: expected exact clamp at 2^15, got "
+                    f"{o[0, 0].item()}"
+                )
+    finally:
+        gemm._SPLITK_FORCE = None

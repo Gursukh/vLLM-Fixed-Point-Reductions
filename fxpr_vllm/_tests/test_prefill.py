@@ -2,12 +2,21 @@ import pytest
 import torch
 
 from .fixed_point_helpers import (
+    ACC_MODE_FLOAT,
+    GRID_ATTN_FRAC,
+    GRID_INT_BITS,
     prefill_fxp_test,
     requires_cuda,
     skip_if_dtype_unsupported,
 )
 
 _DTYPES = [torch.float16, torch.bfloat16, torch.float32]
+
+# Both accumulator arms as (fxp_int_bits, fxp_frac_bits, fxp_acc_mode).
+_ACC_ARMS = [
+    pytest.param((32, 16, 0), id="int32"),
+    pytest.param((GRID_INT_BITS, GRID_ATTN_FRAC, ACC_MODE_FLOAT), id="grid"),
+]
 
 _PREFILL_SEQ_LEN = 32
 _PREFILL_HEADS = 2
@@ -75,9 +84,10 @@ def _make_inputs(batch, seq_lens, num_heads, num_kv_heads, head_dim, seed=42):
 
 def _run_prefill(
     q, k, v, b_start_loc, b_seq_len, max_input_len, dtype,
-    *, is_causal=True, num_kv_splits=1,
+    *, is_causal=True, num_kv_splits=1, acc=(32, 16, 0),
 ):
     """Cast fp32 inputs to dtype, run the kernel, return the output as fp32."""
+    int_bits, frac_bits, acc_mode = acc
     o = torch.empty(q.shape, device="cuda", dtype=dtype)
     prefill_fxp_test(
         q.to(dtype),
@@ -90,6 +100,9 @@ def _run_prefill(
         is_causal=is_causal,
         softmax_scale=_PREFILL_SM_SCALE,
         num_kv_splits=num_kv_splits,
+        fxp_int_bits=int_bits,
+        fxp_frac_bits=frac_bits,
+        fxp_acc_mode=acc_mode,
     )
     return o.float()
 
@@ -97,7 +110,8 @@ def _run_prefill(
 @requires_cuda
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("batch", [1, 2])
-def test_prefill_correctness_causal(dtype, batch):
+@pytest.mark.parametrize("acc", _ACC_ARMS)
+def test_prefill_correctness_causal(dtype, batch, acc):
     skip_if_dtype_unsupported(dtype)
     seq_lens = [_PREFILL_SEQ_LEN] * batch
     q, k, v, b_start_loc, b_seq_len = _make_inputs(
@@ -105,7 +119,8 @@ def test_prefill_correctness_causal(dtype, batch):
     )
 
     o = _run_prefill(
-        q, k, v, b_start_loc, b_seq_len, _PREFILL_SEQ_LEN, dtype, is_causal=True
+        q, k, v, b_start_loc, b_seq_len, _PREFILL_SEQ_LEN, dtype,
+        is_causal=True, acc=tuple(acc),
     )
     ref = _ref_attention(
         q, k, v, b_start_loc, b_seq_len, is_causal=True, sm_scale=_PREFILL_SM_SCALE
@@ -161,10 +176,11 @@ def test_prefill_variable_seq_lens(dtype):
 @requires_cuda
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("num_kv_splits", [1, 2, 4, 8])
-def test_prefill_invariant_across_kv_splits(dtype, num_kv_splits):
+@pytest.mark.parametrize("acc", _ACC_ARMS)
+def test_prefill_invariant_across_kv_splits(dtype, num_kv_splits, acc):
     skip_if_dtype_unsupported(dtype)
     # splits=1 takes the fused path, >1 takes the atomic-add split path. Outputs
-    # must match.
+    # must match (fp32 atomics of grid values are exact in float mode).
     seq_lens = [96, 64]
     q, k, v, b_start_loc, b_seq_len = _make_inputs(
         2, seq_lens, _PREFILL_HEADS, _PREFILL_KV_HEADS, _PREFILL_HEAD_DIM, seed=5
@@ -172,15 +188,15 @@ def test_prefill_invariant_across_kv_splits(dtype, num_kv_splits):
 
     o_ref = _run_prefill(
         q, k, v, b_start_loc, b_seq_len, max(seq_lens), dtype,
-        is_causal=True, num_kv_splits=1,
+        is_causal=True, num_kv_splits=1, acc=acc,
     )
     o_got = _run_prefill(
         q, k, v, b_start_loc, b_seq_len, max(seq_lens), dtype,
-        is_causal=True, num_kv_splits=num_kv_splits,
+        is_causal=True, num_kv_splits=num_kv_splits, acc=acc,
     )
 
     assert torch.equal(o_ref, o_got), (
-        f"prefill diverged at num_kv_splits={num_kv_splits} ({dtype}), "
+        f"prefill diverged at num_kv_splits={num_kv_splits} ({dtype}, acc={acc}), "
         f"max diff = {(o_ref - o_got).abs().max().item()}"
     )
 
@@ -246,7 +262,8 @@ def test_float_accumulation_is_order_dependent():
 
 @requires_cuda
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_fixedpoint_prefill_is_tile_permutation_invariant(dtype):
+@pytest.mark.parametrize("acc", _ACC_ARMS)
+def test_fixedpoint_prefill_is_tile_permutation_invariant(dtype, acc):
     skip_if_dtype_unsupported(dtype)
     # Permuting whole BLOCK_N-aligned KV tiles is bit-exact since the cross-tile
     # reduction is an integer sum. Per-element permutation is not. Same contract
@@ -262,7 +279,7 @@ def test_fixedpoint_prefill_is_tile_permutation_invariant(dtype):
     b_start_loc = torch.tensor([0], device="cuda", dtype=torch.int32)
 
     o_orig = _run_prefill(
-        q, k, v, b_start_loc, b_seq_len, seq_len, dtype, is_causal=False
+        q, k, v, b_start_loc, b_seq_len, seq_len, dtype, is_causal=False, acc=acc
     )
 
     n_tiles = seq_len // _PERM_BLOCK
@@ -272,7 +289,8 @@ def test_fixedpoint_prefill_is_tile_permutation_invariant(dtype):
         for t in tile_perm
     ])
     o_perm = _run_prefill(
-        q, k[idx], v[idx], b_start_loc, b_seq_len, seq_len, dtype, is_causal=False
+        q, k[idx], v[idx], b_start_loc, b_seq_len, seq_len, dtype,
+        is_causal=False, acc=acc,
     )
 
     assert torch.equal(o_orig, o_perm), (
@@ -283,7 +301,8 @@ def test_fixedpoint_prefill_is_tile_permutation_invariant(dtype):
 
 @requires_cuda
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_prefill_deterministic_across_runs(dtype):
+@pytest.mark.parametrize("acc", _ACC_ARMS)
+def test_prefill_deterministic_across_runs(dtype, acc):
     skip_if_dtype_unsupported(dtype)
     q, k, v, b_start_loc, b_seq_len = _make_inputs(
         1,
@@ -296,7 +315,8 @@ def test_prefill_deterministic_across_runs(dtype):
 
     results = [
         _run_prefill(
-            q, k, v, b_start_loc, b_seq_len, _PREFILL_SEQ_LEN, dtype, is_causal=True
+            q, k, v, b_start_loc, b_seq_len, _PREFILL_SEQ_LEN, dtype,
+            is_causal=True, acc=acc,
         )
         for _ in range(5)
     ]

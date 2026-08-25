@@ -75,6 +75,7 @@ class FixedPointLinearMethod(QuantizeMethodBase):
         cfg = get_runtime_config()
         self.fxp_int_bits = cfg.fxp_int_bits
         self.fxp_frac_bits = cfg.fxp_frac_bits
+        self.fxp_acc_mode = cfg.fxp_acc_mode
 
     def create_weights(
         self,
@@ -112,7 +113,12 @@ class FixedPointLinearMethod(QuantizeMethodBase):
         layer.register_parameter("weight", None)
 
         # warm gemm_fxp for this shape now so we don't JIT on first request.
-        warmup_gemm(layer.weight_native, self.fxp_int_bits, self.fxp_frac_bits)
+        warmup_gemm(
+            layer.weight_native,
+            self.fxp_int_bits,
+            self.fxp_frac_bits,
+            self.fxp_acc_mode,
+        )
         # warm rms_norm too; one binary per (hidden, dtype) covers all batches.
         K = layer.weight_native.shape[0]
         warmup_rms_norm(K, layer.weight_native.dtype, layer.weight_native.device)
@@ -124,7 +130,12 @@ class FixedPointLinearMethod(QuantizeMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return gemm_fxp(
-            x, layer.weight_native, bias, self.fxp_int_bits, self.fxp_frac_bits
+            x,
+            layer.weight_native,
+            bias,
+            self.fxp_int_bits,
+            self.fxp_frac_bits,
+            self.fxp_acc_mode,
         )
 
 
@@ -139,6 +150,7 @@ class FixedPointEmbeddingMethod(QuantizeMethodBase):
         cfg = get_runtime_config()
         self.fxp_int_bits = cfg.fxp_int_bits
         self.fxp_frac_bits = cfg.fxp_frac_bits
+        self.fxp_acc_mode = cfg.fxp_acc_mode
 
     def create_weights(
         self,
@@ -170,7 +182,12 @@ class FixedPointEmbeddingMethod(QuantizeMethodBase):
             layer.weight_native = layer.weight.data.t().contiguous()
 
         # warm gemm_fxp for the lm_head shape now.
-        warmup_gemm(layer.weight_native, self.fxp_int_bits, self.fxp_frac_bits)
+        warmup_gemm(
+            layer.weight_native,
+            self.fxp_int_bits,
+            self.fxp_frac_bits,
+            self.fxp_acc_mode,
+        )
 
     def apply(
         self,
@@ -179,7 +196,12 @@ class FixedPointEmbeddingMethod(QuantizeMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return gemm_fxp(
-            x, layer.weight_native, bias, self.fxp_int_bits, self.fxp_frac_bits
+            x,
+            layer.weight_native,
+            bias,
+            self.fxp_int_bits,
+            self.fxp_frac_bits,
+            self.fxp_acc_mode,
         )
 
     def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:

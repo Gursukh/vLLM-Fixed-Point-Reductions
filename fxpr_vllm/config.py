@@ -5,6 +5,15 @@ from dataclasses import dataclass
 DEFAULT_FXP_INT_BITS = 32
 DEFAULT_FXP_FRAC_BITS = 16
 
+# Accumulator strategy. INT quantises partials to integers and sums in
+# int16/32/64. FLOAT quantises onto the fp32 integer grid (mantissa-as-int) and
+# sums in plain fp32, which is exact while |sum| < 2^23 in scaled units.
+ACC_MODE_INT = 0
+ACC_MODE_FLOAT = 1
+_ACC_TYPE_TO_MODE = {"int": ACC_MODE_INT, "float": ACC_MODE_FLOAT}
+# fp32 has a 24-bit significand; float mode's format budget is pinned to it.
+FLOAT_ACC_INT_BITS = 24
+
 logger = logging.getLogger("fxpr_vllm")
 
 
@@ -27,6 +36,7 @@ def _env_flag(name: str) -> bool:
 class FxpRuntimeConfig:
     fxp_int_bits: int = DEFAULT_FXP_INT_BITS
     fxp_frac_bits: int = DEFAULT_FXP_FRAC_BITS
+    fxp_acc_mode: int = ACC_MODE_INT
     enable_rms_norm: bool = True
     enable_lm_head: bool = True
     disable_attention_warmup: bool = False
@@ -35,8 +45,27 @@ class FxpRuntimeConfig:
 
 
 def load_runtime_config() -> FxpRuntimeConfig:
+    acc_type = os.getenv("FXPR_ACC_TYPE") or "int"
+    if acc_type not in _ACC_TYPE_TO_MODE:
+        logger.warning(
+            "Invalid FXPR_ACC_TYPE=%r; must be 'int' or 'float'. Using 'int'.",
+            acc_type,
+        )
+        acc_type = "int"
+    acc_mode = _ACC_TYPE_TO_MODE[acc_type]
+
     int_bits = _env_int("FXPR_INT_BITS", DEFAULT_FXP_INT_BITS)
-    if int_bits not in (16, 32, 64):
+    if acc_mode == ACC_MODE_FLOAT:
+        # The fp32 grid has a fixed 24-bit budget; the width knob doesn't apply.
+        if os.getenv("FXPR_INT_BITS") not in (None, "", str(FLOAT_ACC_INT_BITS)):
+            logger.warning(
+                "FXPR_ACC_TYPE=float caps FXPR_INT_BITS to %d (fp32 mantissa "
+                "budget); ignoring FXPR_INT_BITS=%d.",
+                FLOAT_ACC_INT_BITS,
+                int_bits,
+            )
+        int_bits = FLOAT_ACC_INT_BITS
+    elif int_bits not in (16, 32, 64):
         logger.warning(
             "Invalid FXPR_INT_BITS=%d; must be 16/32/64. Using default %d.",
             int_bits,
@@ -61,6 +90,7 @@ def load_runtime_config() -> FxpRuntimeConfig:
     return FxpRuntimeConfig(
         fxp_int_bits=int_bits,
         fxp_frac_bits=frac_bits,
+        fxp_acc_mode=acc_mode,
         enable_rms_norm=not _env_flag("FXPR_DISABLE_RMS_NORM"),
         enable_lm_head=not _env_flag("FXPR_DISABLE_LM_HEAD"),
         disable_attention_warmup=_env_flag("FXPR_DISABLE_ATTENTION_WARMUP"),

@@ -17,6 +17,14 @@ _FLOAT_BITS_BY_DTYPE = {
 
 DEFAULT_FXP_FRAC_BITS = 16
 
+# Float (fp32-grid) accumulator mode. int_bits is pinned to the 24-bit fp32
+# significand budget; frac defaults follow the Trainium-validated settings
+# (GEMM range +-2^14, attention denominator budget for ctx <= 2^11).
+ACC_MODE_FLOAT = 1
+GRID_INT_BITS = 24
+GRID_GEMM_FRAC = 8
+GRID_ATTN_FRAC = 11
+
 
 def float_to_fixed(
     x: torch.Tensor,
@@ -64,6 +72,7 @@ def gemm_fxp_test(
     bias: torch.Tensor | None = None,
     fxp_int_bits: int = 32,
     fxp_frac_bits: int = DEFAULT_FXP_FRAC_BITS,
+    fxp_acc_mode: int = 0,
 ) -> torch.Tensor:
     return torch.ops.fxpr.gemm_fxp(
         a.contiguous(),
@@ -71,6 +80,7 @@ def gemm_fxp_test(
         bias if bias is None else bias.contiguous(),
         int(fxp_int_bits),
         int(fxp_frac_bits),
+        int(fxp_acc_mode),
     )
 
 
@@ -92,6 +102,7 @@ def prefill_fxp_test(
     num_kv_splits: int = 1,
     fxp_int_bits: int = 32,
     fxp_frac_bits: int = DEFAULT_FXP_FRAC_BITS,
+    fxp_acc_mode: int = 0,
 ) -> None:
     # page_size 1, so one block per token.
     if alibi_slopes is not None:
@@ -142,4 +153,5 @@ def prefill_fxp_test(
         0.0,
         0,
         int(num_kv_splits),
+        int(fxp_acc_mode),
     )

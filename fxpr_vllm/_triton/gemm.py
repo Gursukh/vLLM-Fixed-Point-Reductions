@@ -1,7 +1,8 @@
 """Tensor-core fixed-point GEMM. Persistent kernel for prefill, split-K kernel
 for tall-skinny decode. Both quantise each per-K-tile fp32 partial to a
-fixed-point int and accumulate in ints, so the result is bit-identical no matter
-how the problem is tiled or split.
+fixed-point value and accumulate exactly (ints in int mode, integer-valued fp32
+grid values in float mode), so the result is bit-identical no matter how the
+problem is tiled or split.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ..config import ACC_MODE_INT
 from .fxp import fxp_constants, float_to_fixed, fixed_to_float
 
 
@@ -282,7 +284,9 @@ def _gemm_splitk_kernel(
             a_ptrs += adv_ak
             b_ptrs += adv_bk
 
-        # Integer atomic-add is commutative, so this is race-free.
+        # The atomic-add is exact for both accumulator modes (integer adds, or
+        # fp32 adds of integer-valued grid values), so it commutes: race-free
+        # and order-free either way.
         c_int_ptrs = (
             c_int_ptr + offs_m_raw[:, None] * stride_cim + offs_n_raw[None, :] * stride_cin
         )
@@ -362,10 +366,11 @@ def _device_sm_count(device: torch.device) -> int:
 # (autotune_split_k); anything warmup didn't probe stays persistent.
 _SPLITK_SPLIT = 2          # split count autotune tries (and the cap)
 
-# Measured split choice (1 or 2), keyed by (sk_pid_m, N, K, dtype, int_bits).
-# sk_pid_m is the split-K kernel's row-tile count, ceil(M / BLOCK_M). Keying on
-# it rather than the coarser autotune bucket keeps batch sizes that want
-# different paths from sharing an entry. Missing key means stay persistent.
+# Measured split choice (1 or 2), keyed by
+# (sk_pid_m, N, K, dtype, int_bits, acc_mode). sk_pid_m is the split-K kernel's
+# row-tile count, ceil(M / BLOCK_M). Keying on it rather than the coarser
+# autotune bucket keeps batch sizes that want different paths from sharing an
+# entry. Missing key means stay persistent.
 _SPLITK_CHOICE: dict[tuple, int] = {}
 # Set only while autotune_split_k is timing, to pin a path. None otherwise.
 _SPLITK_FORCE: int | None = None
@@ -382,17 +387,19 @@ def _resolve_split_k(
     scratch_ints: int,
     sk_num_tiles_mn: int,
     locks_capacity: int,
+    acc_mode: int = ACC_MODE_INT,
 ) -> int:
     """Pick the split count for this call. While warmup is timing, use the pinned
     value; otherwise use what warmup measured, defaulting to persistent. Clamped
     so it can't exceed the K-tiles, overrun the c_int scratch (M*N), or index past
     the lock buffer (one lock per (m,n) tile)."""
-    if int_bits == 16:   # int16 atomics aren't widely supported
+    # int16 atomics aren't widely supported; float mode always has fp32 atomics.
+    if acc_mode == ACC_MODE_INT and int_bits == 16:
         return 1
     if _SPLITK_FORCE is not None:
         split = _SPLITK_FORCE
     else:
-        split = _SPLITK_CHOICE.get((sk_pid_m, N, K, dtype, int_bits), 1)
+        split = _SPLITK_CHOICE.get((sk_pid_m, N, K, dtype, int_bits, acc_mode), 1)
     if split <= 1:
         return 1
     split = min(split, num_k_tiles)
@@ -594,6 +601,7 @@ def gemm_fxp_run(
     bias: torch.Tensor | None,
     int_bits: int,
     fxp_frac_bits: int,
+    acc_mode: int = ACC_MODE_INT,
 ) -> torch.Tensor:
     # Hot path (once per linear per forward), so skip validation - callers feed
     # known-good tensors and Triton raises on real shape/dtype problems.
@@ -606,7 +614,7 @@ def gemm_fxp_run(
         return c
 
     scale, inv_scale, qmin, qmax, tl_int_dtype, torch_int_dtype = fxp_constants(
-        int_bits, fxp_frac_bits
+        int_bits, fxp_frac_bits, acc_mode
     )
     io_dtype = _TORCH_TO_TL_FLOAT[a.dtype]
     block_k = _BLOCK_K_BY_DTYPE[a.dtype]
@@ -625,7 +633,7 @@ def gemm_fxp_run(
     locks_capacity = _splitk_locks_len(target_programs)
     split_k = _resolve_split_k(
         sk_num_pid_m, num_k_tiles, int_bits, M, N, K, a.dtype, scratch_ints,
-        sk_num_tiles_mn, locks_capacity,
+        sk_num_tiles_mn, locks_capacity, acc_mode,
     )
 
     if split_k == 1:
@@ -757,7 +765,10 @@ _AUTOTUNE_MARGIN = 0.02   # split must be at least 2% faster to win
 
 
 def autotune_split_k(
-    weight_native: torch.Tensor, int_bits: int, frac_bits: int
+    weight_native: torch.Tensor,
+    int_bits: int,
+    frac_bits: int,
+    acc_mode: int = ACC_MODE_INT,
 ) -> int:
     """Time persistent vs two-way split for this (K, N) weight at each split-K
     row-tile count and cache the faster one in _SPLITK_CHOICE. Call from warmup
@@ -766,7 +777,7 @@ def autotune_split_k(
     can't split and stay persistent. Returns the number of tile counts routed to
     split-K."""
     global _SPLITK_FORCE
-    if int_bits == 16:
+    if acc_mode == ACC_MODE_INT and int_bits == 16:
         return 0
     K, N = weight_native.shape
     dtype = weight_native.dtype
@@ -794,19 +805,23 @@ def autotune_split_k(
             for force in paths:
                 _SPLITK_FORCE = force
                 for _ in range(_AUTOTUNE_WARMUP):   # settle and JIT, discarded
-                    gemm_fxp_run(a, weight_native, None, int_bits, frac_bits)
+                    gemm_fxp_run(
+                        a, weight_native, None, int_bits, frac_bits, acc_mode
+                    )
                 torch.cuda.synchronize(device)
                 per_call = []
                 for _ in range(_AUTOTUNE_REPS):
                     start.record()
                     for _ in range(_AUTOTUNE_ITERS):
-                        gemm_fxp_run(a, weight_native, None, int_bits, frac_bits)
+                        gemm_fxp_run(
+                            a, weight_native, None, int_bits, frac_bits, acc_mode
+                        )
                     end.record()
                     end.synchronize()
                     per_call.append(start.elapsed_time(end) / _AUTOTUNE_ITERS)
                 t[force] = statistics.median(per_call)
             use_split = t[_SPLITK_SPLIT] < t[1] * (1.0 - _AUTOTUNE_MARGIN)
-            _SPLITK_CHOICE[(pid_m, N, K, dtype, int_bits)] = (
+            _SPLITK_CHOICE[(pid_m, N, K, dtype, int_bits, acc_mode)] = (
                 _SPLITK_SPLIT if use_split else 1
             )
             routed += int(use_split)

@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ..config import ACC_MODE_FLOAT, ACC_MODE_INT
 from .fxp import fxp_constants, float_to_fixed, fixed_to_float, exp2_saturating
 
 
@@ -58,7 +59,10 @@ def _fixed_to_float_kernel(
 
 
 def float_to_fixed_run(
-    x: torch.Tensor, int_bits: int, fxp_frac_bits: int
+    x: torch.Tensor,
+    int_bits: int,
+    fxp_frac_bits: int,
+    acc_mode: int = ACC_MODE_INT,
 ) -> torch.Tensor:
     if not x.is_cuda:
         raise RuntimeError("float_to_fixed: input must be CUDA")
@@ -68,8 +72,9 @@ def float_to_fixed_run(
             f"expected one of {_SUPPORTED_FLOAT_DTYPES}"
         )
 
+    # In float (fp32-grid) mode the output is fp32 grid values in scaled units.
     scale, _, qmin, qmax, tl_int_dtype, torch_int_dtype = fxp_constants(
-        int_bits, fxp_frac_bits
+        int_bits, fxp_frac_bits, acc_mode
     )
 
     x_c = x.contiguous()
@@ -93,14 +98,21 @@ def float_to_fixed_run(
 
 
 def fixed_to_float_run(
-    x: torch.Tensor, float_bits: int, fxp_frac_bits: int
+    x: torch.Tensor,
+    float_bits: int,
+    fxp_frac_bits: int,
+    acc_mode: int = ACC_MODE_INT,
 ) -> torch.Tensor:
     if not x.is_cuda:
         raise RuntimeError("fixed_to_float: input must be CUDA")
-    if x.dtype not in _SUPPORTED_INT_DTYPES:
+    # Float (fp32-grid) mode dequantises fp32 grid values in scaled units.
+    supported = (
+        (torch.float32,) if acc_mode == ACC_MODE_FLOAT else _SUPPORTED_INT_DTYPES
+    )
+    if x.dtype not in supported:
         raise TypeError(
             f"fixed_to_float: unsupported input dtype {x.dtype}; "
-            f"expected one of {_SUPPORTED_INT_DTYPES}"
+            f"expected one of {supported}"
         )
     if float_bits not in _FLOAT_BITS_TO_TL:
         raise ValueError(f"float_bits must be 16/32/64, got {float_bits}")

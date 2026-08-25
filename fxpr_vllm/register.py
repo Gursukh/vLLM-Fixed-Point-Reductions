@@ -14,9 +14,16 @@ def register() -> None:
         return
 
     cfg = get_runtime_config()
+    if cfg.fxp_acc_mode == 1:
+        # fp32-grid format: sign + (22 - f) whole + f frac bits.
+        acc_desc = "float (fp32 grid, range +-%g)" % (
+            2.0 ** (22 - cfg.fxp_frac_bits)
+        )
+    else:
+        acc_desc = "int"
     logger.info(
-        "fxpr_vllm: int_bits=%d frac_bits=%d rms_norm=%s lm_head=%s",
-        cfg.fxp_int_bits, cfg.fxp_frac_bits,
+        "fxpr_vllm: acc=%s int_bits=%d frac_bits=%d rms_norm=%s lm_head=%s",
+        acc_desc, cfg.fxp_int_bits, cfg.fxp_frac_bits,
         cfg.enable_rms_norm, cfg.enable_lm_head,
     )
 

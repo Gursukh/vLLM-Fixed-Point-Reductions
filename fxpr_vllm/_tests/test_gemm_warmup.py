@@ -18,7 +18,8 @@ def test_resolve_split_k_uses_cache_then_persistent():
     and fall back to persistent when int16, K-tiles, scratch, or the lock buffer
     don't allow a split. Un-probed shapes stay persistent. No GPU needed."""
     dtype = torch.bfloat16
-    key = (3, 4096, 14336, dtype, 32)  # (sk_pid_m, N, K, dtype, int_bits)
+    # (sk_pid_m, N, K, dtype, int_bits, acc_mode)
+    key = (3, 4096, 14336, dtype, 32, 0)
     big = 10**12  # scratch/locks big enough to never be the limiter
     tiles = 192   # sk_num_tiles_mn, fits any non-binding lock capacity
     saved = dict(gemm._SPLITK_CHOICE)
@@ -41,6 +42,14 @@ def test_resolve_split_k_uses_cache_then_persistent():
 
         # int16 never splits, regardless of cache
         assert _resolve_split_k(3, 112, 16, 192, 4096, 14336, dtype, big, tiles, big) == 1
+
+        # float mode reads its own cache entry, independent of the int arm's
+        float_key = (3, 4096, 14336, dtype, 24, 1)
+        gemm._SPLITK_CHOICE[key] = 1
+        gemm._SPLITK_CHOICE[float_key] = 2
+        assert _resolve_split_k(
+            3, 112, 24, 192, 4096, 14336, dtype, big, tiles, big, acc_mode=1
+        ) == 2
 
         # scratch too small for M*N falls back to persistent
         gemm._SPLITK_CHOICE[key] = 2
@@ -76,7 +85,7 @@ def test_warmup_covers_full_M_sweep():
     w = torch.zeros(K, N, device="cuda", dtype=dtype)
 
     # Drop any prior warmup state so we test this run, not a leftover.
-    _gemm_warmed.discard((K, N, dtype, 32, 16))
+    _gemm_warmed.discard((K, N, dtype, 32, 16, 0))
 
     warmup_gemm(w, 32, 16)
 
@@ -117,7 +126,7 @@ def test_warmup_dedup():
 
     K, N = 2048, 128
     w = torch.zeros(K, N, device="cuda", dtype=dtype)
-    _gemm_warmed.discard((K, N, dtype, 32, 16))
+    _gemm_warmed.discard((K, N, dtype, 32, 16, 0))
 
     warmup_gemm(w, 32, 16)
     autotune_after_first = len(_gemm_kernel_autotuned.cache)

@@ -145,6 +145,7 @@ class DeterministicAttentionImpl(AttentionImpl):
         self.attn_type = attn_type
         self.fxp_int_bits = cfg.fxp_int_bits
         self.fxp_frac_bits = cfg.fxp_frac_bits
+        self.fxp_acc_mode = cfg.fxp_acc_mode
 
         if alibi_slopes is not None:
             slopes = torch.tensor(alibi_slopes, dtype=torch.float32) * RCP_LN2
@@ -186,6 +187,7 @@ class DeterministicAttentionImpl(AttentionImpl):
             self.logits_soft_cap,
             self.fxp_int_bits,
             self.fxp_frac_bits,
+            self.fxp_acc_mode,
         )
 
         num_tokens = query.shape[0]
@@ -246,6 +248,7 @@ class DeterministicAttentionImpl(AttentionImpl):
             float(self.logits_soft_cap),
             int(self.window_size),
             0,  # num_kv_splits=0: auto-pick the split count
+            int(self.fxp_acc_mode),
         )
 
         return output.view(num_tokens, self.num_heads * self.head_size)

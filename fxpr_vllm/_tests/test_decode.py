@@ -2,7 +2,13 @@ import pytest
 import torch
 
 import fxpr_vllm  # noqa: F401
-from .fixed_point_helpers import requires_cuda, skip_if_dtype_unsupported
+from .fixed_point_helpers import (
+    ACC_MODE_FLOAT,
+    GRID_ATTN_FRAC,
+    GRID_INT_BITS,
+    requires_cuda,
+    skip_if_dtype_unsupported,
+)
 
 _NUM_HEADS = 4
 _NUM_KV_HEADS = 2
@@ -10,6 +16,12 @@ _HEAD_DIM = 32
 _PAGE_SIZE = 16
 _SM_SCALE = 1.0 / (_HEAD_DIM**0.5)
 _DTYPES = [torch.float16, torch.bfloat16, torch.float32]
+
+# Both accumulator arms as (fxp_int_bits, fxp_frac_bits, fxp_acc_mode).
+_ACC_ARMS = [
+    pytest.param((32, 16, 0), id="int32"),
+    pytest.param((GRID_INT_BITS, GRID_ATTN_FRAC, ACC_MODE_FLOAT), id="grid"),
+]
 
 
 def _build_decode_inputs(seq_lens, num_blocks_per_seq, dtype):
@@ -42,7 +54,11 @@ def _build_decode_inputs(seq_lens, num_blocks_per_seq, dtype):
     return q, kv_cache, query_start_loc, seq_lens_t, block_table
 
 
-def _run_decode(q, kv_cache, query_start_loc, seq_lens, block_table, num_kv_splits):
+def _run_decode(
+    q, kv_cache, query_start_loc, seq_lens, block_table, num_kv_splits,
+    acc=(32, 16, 0),
+):
+    int_bits, frac_bits, acc_mode = acc
     o = torch.empty_like(q)
     torch.ops.fxpr.unified_attention_fxp(
         q,
@@ -55,11 +71,12 @@ def _run_decode(q, kv_cache, query_start_loc, seq_lens, block_table, num_kv_spli
         None,
         True,
         float(_SM_SCALE),
-        32,
-        16,
+        int(int_bits),
+        int(frac_bits),
         0.0,
         0,
         int(num_kv_splits),
+        int(acc_mode),
     )
     return o
 
@@ -67,7 +84,8 @@ def _run_decode(q, kv_cache, query_start_loc, seq_lens, block_table, num_kv_spli
 @requires_cuda
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("num_kv_splits", [1, 2, 4, 8])
-def test_decode_invariant_across_kv_splits(dtype, num_kv_splits):
+@pytest.mark.parametrize("acc", _ACC_ARMS)
+def test_decode_invariant_across_kv_splits(dtype, num_kv_splits, acc):
     skip_if_dtype_unsupported(dtype)
     # Seqs span several BLOCK_N tiles so the split has something to divide.
     seq_lens = [160, 96]
@@ -75,29 +93,33 @@ def test_decode_invariant_across_kv_splits(dtype, num_kv_splits):
         seq_lens, num_blocks_per_seq=10, dtype=dtype
     )
 
-    o_ref = _run_decode(q, kv_cache, qsl, sl, bt, num_kv_splits=1)
-    o_got = _run_decode(q, kv_cache, qsl, sl, bt, num_kv_splits=num_kv_splits)
+    o_ref = _run_decode(q, kv_cache, qsl, sl, bt, num_kv_splits=1, acc=acc)
+    o_got = _run_decode(
+        q, kv_cache, qsl, sl, bt, num_kv_splits=num_kv_splits, acc=acc
+    )
 
     assert torch.equal(o_ref, o_got), (
         f"Decode output diverged at num_kv_splits={num_kv_splits}, dtype={dtype}, "
+        f"acc={acc}, "
         f"max diff = {(o_ref.float() - o_got.float()).abs().max().item()}"
     )
 
 
 @requires_cuda
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_decode_deterministic_across_runs(dtype):
+@pytest.mark.parametrize("acc", _ACC_ARMS)
+def test_decode_deterministic_across_runs(dtype, acc):
     skip_if_dtype_unsupported(dtype)
     seq_lens = [128, 192, 64]
     q, kv_cache, qsl, sl, bt = _build_decode_inputs(
         seq_lens, num_blocks_per_seq=12, dtype=dtype
     )
 
-    first = _run_decode(q, kv_cache, qsl, sl, bt, num_kv_splits=4)
+    first = _run_decode(q, kv_cache, qsl, sl, bt, num_kv_splits=4, acc=acc)
     for _ in range(4):
-        again = _run_decode(q, kv_cache, qsl, sl, bt, num_kv_splits=4)
+        again = _run_decode(q, kv_cache, qsl, sl, bt, num_kv_splits=4, acc=acc)
         assert torch.equal(first, again), (
-            f"Non-deterministic decode ({dtype}): "
+            f"Non-deterministic decode ({dtype}, acc={acc}): "
             f"max diff = {(first.float() - again.float()).abs().max().item()}"
         )
 

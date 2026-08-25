@@ -26,12 +26,15 @@ def _float_dtype_for_bits(float_bits: int) -> torch.dtype:
 
 
 @torch.library.register_fake("fxpr::float_to_fixed")
-def _float_to_fixed_fake(x, int_bits, fxp_frac_bits):
+def _float_to_fixed_fake(x, int_bits, fxp_frac_bits, fxp_acc_mode=0):
+    # Float (fp32-grid) mode emits fp32 grid values in scaled units.
+    if int(fxp_acc_mode) == 1:
+        return torch.empty_like(x, dtype=torch.float32)
     return torch.empty_like(x, dtype=_int_dtype_for_bits(int(int_bits)))
 
 
 @torch.library.register_fake("fxpr::fixed_to_float")
-def _fixed_to_float_fake(x, float_bits, fxp_frac_bits):
+def _fixed_to_float_fake(x, float_bits, fxp_frac_bits, fxp_acc_mode=0):
     return torch.empty_like(x, dtype=_float_dtype_for_bits(int(float_bits)))
 
 
@@ -46,7 +49,7 @@ def _rms_norm_fxp_residual_fake(x, residual, weight_fp32, eps):
 
 
 @torch.library.register_fake("fxpr::gemm_fxp")
-def _gemm_fxp_fake(a, b, bias, fxp_int_bits, fxp_frac_bits):
+def _gemm_fxp_fake(a, b, bias, fxp_int_bits, fxp_frac_bits, fxp_acc_mode=0):
     return a.new_empty((a.shape[0], b.shape[1]))
 
 
@@ -67,6 +70,7 @@ def _unified_attention_fxp_fake(
     logit_softcap,
     window_size,
     num_kv_splits,
+    fxp_acc_mode=0,
 ):
     return None
 

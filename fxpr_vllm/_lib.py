@@ -12,8 +12,17 @@ from ._triton import rms_norm as _triton_rms_norm
 
 _lib = torch.library.Library("fxpr", "DEF")
 
-_lib.define("float_to_fixed(Tensor x, int int_bits, int fxp_frac_bits) -> Tensor")
-_lib.define("fixed_to_float(Tensor x, int float_bits, int fxp_frac_bits) -> Tensor")
+# fxp_acc_mode selects the accumulator strategy (0 = int, 1 = fp32 grid; see
+# config.ACC_MODE_*). It defaults to 0 so existing 5-arg callers are unchanged.
+# In float mode fxp_int_bits is ignored (the fp32 grid's budget is fixed).
+_lib.define(
+    "float_to_fixed(Tensor x, int int_bits, int fxp_frac_bits, "
+    "int fxp_acc_mode=0) -> Tensor"
+)
+_lib.define(
+    "fixed_to_float(Tensor x, int float_bits, int fxp_frac_bits, "
+    "int fxp_acc_mode=0) -> Tensor"
+)
 # rms_norm reduces in fp32, so no bit args.
 _lib.define("rms_norm_fxp(Tensor x, Tensor weight_fp32, float eps) -> Tensor")
 _lib.define(
@@ -22,14 +31,15 @@ _lib.define(
 )
 _lib.define(
     "gemm_fxp(Tensor a, Tensor b, Tensor? bias, int fxp_int_bits, "
-    "int fxp_frac_bits) -> Tensor"
+    "int fxp_frac_bits, int fxp_acc_mode=0) -> Tensor"
 )
 _lib.define(
     "unified_attention_fxp(Tensor q, Tensor kv_cache, Tensor(a!) o, "
     "Tensor query_start_loc, Tensor seq_lens, Tensor block_table, "
     "int max_query_len, Tensor? alibi_slopes, bool is_causal, "
     "float? softmax_scale, int fxp_int_bits, int fxp_frac_bits, "
-    "float logit_softcap, int window_size, int num_kv_splits) -> ()"
+    "float logit_softcap, int window_size, int num_kv_splits, "
+    "int fxp_acc_mode=0) -> ()"
 )
 
 
@@ -40,24 +50,42 @@ def _check_frac_bits(n: int) -> None:
     int(n)
 
 
-def _check_int_bits(n: int) -> None:
+def _check_acc_mode(n: int) -> None:
+    if int(n) not in (0, 1):
+        raise ValueError(f"fxp_acc_mode must be 0 (int) or 1 (float), got {n}")
+
+
+def _check_int_bits(n: int, acc_mode: int = 0) -> None:
+    # Float (fp32-grid) mode ignores int_bits, so any value passes through.
+    if int(acc_mode) == 1:
+        return
     if int(n) not in (16, 32, 64):
         raise ValueError(f"int_bits must be 16/32/64, got {n}")
 
 
 @torch.library.impl("fxpr::float_to_fixed", "CUDA", lib=_lib)
-def _float_to_fixed_cuda(x: torch.Tensor, int_bits: int, fxp_frac_bits: int):
-    _check_int_bits(int_bits)
+def _float_to_fixed_cuda(
+    x: torch.Tensor, int_bits: int, fxp_frac_bits: int, fxp_acc_mode: int = 0
+):
+    _check_acc_mode(fxp_acc_mode)
+    _check_int_bits(int_bits, fxp_acc_mode)
     _check_frac_bits(fxp_frac_bits)
-    return _triton_casts.float_to_fixed_run(x, int(int_bits), int(fxp_frac_bits))
+    return _triton_casts.float_to_fixed_run(
+        x, int(int_bits), int(fxp_frac_bits), int(fxp_acc_mode)
+    )
 
 
 @torch.library.impl("fxpr::fixed_to_float", "CUDA", lib=_lib)
-def _fixed_to_float_cuda(x: torch.Tensor, float_bits: int, fxp_frac_bits: int):
+def _fixed_to_float_cuda(
+    x: torch.Tensor, float_bits: int, fxp_frac_bits: int, fxp_acc_mode: int = 0
+):
     if int(float_bits) not in (16, 32, 64):
         raise ValueError(f"float_bits must be 16/32/64, got {float_bits}")
+    _check_acc_mode(fxp_acc_mode)
     _check_frac_bits(fxp_frac_bits)
-    return _triton_casts.fixed_to_float_run(x, int(float_bits), int(fxp_frac_bits))
+    return _triton_casts.fixed_to_float_run(
+        x, int(float_bits), int(fxp_frac_bits), int(fxp_acc_mode)
+    )
 
 
 @torch.library.impl("fxpr::rms_norm_fxp", "CUDA", lib=_lib)
@@ -84,11 +112,13 @@ def _gemm_fxp_cuda(
     bias: torch.Tensor | None,
     fxp_int_bits: int,
     fxp_frac_bits: int,
+    fxp_acc_mode: int = 0,
 ):
-    _check_int_bits(fxp_int_bits)
+    _check_acc_mode(fxp_acc_mode)
+    _check_int_bits(fxp_int_bits, fxp_acc_mode)
     _check_frac_bits(fxp_frac_bits)
     return _triton_gemm.gemm_fxp_run(
-        a, b, bias, int(fxp_int_bits), int(fxp_frac_bits)
+        a, b, bias, int(fxp_int_bits), int(fxp_frac_bits), int(fxp_acc_mode)
     )
 
 
@@ -109,8 +139,10 @@ def _unified_attention_fxp_cuda(
     logit_softcap: float,
     window_size: int,
     num_kv_splits: int,
+    fxp_acc_mode: int = 0,
 ):
-    _check_int_bits(fxp_int_bits)
+    _check_acc_mode(fxp_acc_mode)
+    _check_int_bits(fxp_int_bits, fxp_acc_mode)
     _check_frac_bits(fxp_frac_bits)
     _triton_attention.unified_attention_fxp_run(
         q,
@@ -128,4 +160,5 @@ def _unified_attention_fxp_cuda(
         float(logit_softcap),
         int(window_size),
         int(num_kv_splits),
+        int(fxp_acc_mode),
     )

@@ -23,6 +23,7 @@ def warmup_attention(
     logit_softcap: float,
     int_bits: int,
     frac_bits: int,
+    acc_mode: int = 0,
 ) -> None:
     """Compile all attention configs once, on the first eager forward."""
     global _attn_warmed
@@ -39,7 +40,7 @@ def warmup_attention(
     try:
         _do_warmup_attention(
             num_heads, num_kv_heads, head_size, dtype, device,
-            window_size, logit_softcap, int_bits, frac_bits,
+            window_size, logit_softcap, int_bits, frac_bits, acc_mode,
         )
     except Exception as e:  # noqa: BLE001 - warmup must not break serving
         logger.warning("fxpr attention warmup skipped: %s", e)
@@ -47,7 +48,7 @@ def warmup_attention(
 
 def _do_warmup_attention(
     num_heads, num_kv_heads, head_size, dtype, device,
-    window_size, logit_softcap, int_bits, frac_bits,
+    window_size, logit_softcap, int_bits, frac_bits, acc_mode,
 ) -> None:
     from ._triton.attention import _SPLIT_OCCUPANCY, _arch_info, _next_pow2
 
@@ -75,6 +76,7 @@ def _do_warmup_attention(
             None, True, softmax_scale,
             int(int_bits), int(frac_bits),
             float(logit_softcap), int(window_size), int(splits),
+            int(acc_mode),
         )
 
     # runtime split count is a power of two up to num_sms * occupancy, which can
@@ -131,7 +133,7 @@ def warmup_rms_norm(
 
 
 def warmup_gemm(
-    weight_native: torch.Tensor, int_bits: int, frac_bits: int
+    weight_native: torch.Tensor, int_bits: int, frac_bits: int, acc_mode: int = 0
 ) -> None:
     """Compile gemm_fxp for one (K, N) weight and pick its split-K policy by
     measurement. Deduped by shape.
@@ -145,7 +147,7 @@ def warmup_gemm(
     K, N = weight_native.shape
     dtype = weight_native.dtype
     device = weight_native.device
-    key = (K, N, dtype, int(int_bits), int(frac_bits))
+    key = (K, N, dtype, int(int_bits), int(frac_bits), int(acc_mode))
     if key in _gemm_warmed:
         return
     _gemm_warmed.add(key)
@@ -164,14 +166,18 @@ def warmup_gemm(
             a = torch.zeros(b, K, device=device, dtype=dtype)
             for bias_arg in (None, bias):
                 torch.ops.fxpr.gemm_fxp(
-                    a, weight_native, bias_arg, int(int_bits), int(frac_bits)
+                    a, weight_native, bias_arg, int(int_bits), int(frac_bits),
+                    int(acc_mode),
                 )
                 torch.ops.fxpr.gemm_fxp(
-                    a, weight_native, bias_arg, int(int_bits), int(frac_bits)
+                    a, weight_native, bias_arg, int(int_bits), int(frac_bits),
+                    int(acc_mode),
                 )
 
         # measure and cache the split-K choice; this also compiles its binary.
-        n_split = autotune_split_k(weight_native, int(int_bits), int(frac_bits))
+        n_split = autotune_split_k(
+            weight_native, int(int_bits), int(frac_bits), int(acc_mode)
+        )
 
         torch.cuda.synchronize(device)
         logger.info(

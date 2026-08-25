@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from ..config import ACC_MODE_INT
 from .fxp import fxp_constants, float_to_fixed, fixed_to_float
 
 
@@ -716,6 +717,7 @@ def unified_attention_fxp_run(
     logit_softcap: float,
     window_size: int,
     num_kv_splits: int,
+    acc_mode: int = ACC_MODE_INT,
 ) -> None:
     if not (q.is_cuda and kv_cache.is_cuda and o.is_cuda):
         raise RuntimeError("unified_attention_fxp: tensors must be CUDA")
@@ -785,7 +787,7 @@ def unified_attention_fxp_run(
     )
 
     scale, inv_scale, qmin, qmax, tl_int_dtype, torch_int_dtype = fxp_constants(
-        int(fxp_int_bits), int(fxp_frac_bits)
+        int(fxp_int_bits), int(fxp_frac_bits), int(acc_mode)
     )
     io_dtype = _TORCH_TO_TL_FLOAT[q.dtype]
     allow_tf32 = q.dtype == torch.float32
@@ -855,7 +857,8 @@ def unified_attention_fxp_run(
     )
     # Triton's integer atomic_add has no int16 variant, so the split combine
     # accumulates 16-bit fixed point in int32 buffers (exact, so identical to the
-    # fused path). Other widths use their native integer dtype.
+    # fused path). Other widths use their native integer dtype; float mode falls
+    # through to fp32 buffers, where atomic adds of grid values are also exact.
     if torch_int_dtype == torch.int16:
         tl_acc_dtype, torch_acc_dtype = tl.int32, torch.int32
     else:
