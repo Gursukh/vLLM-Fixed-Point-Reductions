@@ -31,7 +31,7 @@ _lib.define(
 )
 _lib.define(
     "gemm_fxp(Tensor a, Tensor b, Tensor? bias, int fxp_int_bits, "
-    "int fxp_frac_bits, int fxp_acc_mode=0) -> Tensor"
+    "int fxp_frac_bits, int fxp_acc_mode=0, Tensor? b_scale=None) -> Tensor"
 )
 _lib.define(
     "unified_attention_fxp(Tensor q, Tensor kv_cache, Tensor(a!) o, "
@@ -113,12 +113,14 @@ def _gemm_fxp_cuda(
     fxp_int_bits: int,
     fxp_frac_bits: int,
     fxp_acc_mode: int = 0,
+    b_scale: torch.Tensor | None = None,
 ):
     _check_acc_mode(fxp_acc_mode)
     _check_int_bits(fxp_int_bits, fxp_acc_mode)
     _check_frac_bits(fxp_frac_bits)
     return _triton_gemm.gemm_fxp_run(
-        a, b, bias, int(fxp_int_bits), int(fxp_frac_bits), int(fxp_acc_mode)
+        a, b, bias, int(fxp_int_bits), int(fxp_frac_bits), int(fxp_acc_mode),
+        b_scale,
     )
 
 

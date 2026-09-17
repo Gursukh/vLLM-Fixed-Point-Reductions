@@ -49,7 +49,8 @@ def _rms_norm_fxp_residual_fake(x, residual, weight_fp32, eps):
 
 
 @torch.library.register_fake("fxpr::gemm_fxp")
-def _gemm_fxp_fake(a, b, bias, fxp_int_bits, fxp_frac_bits, fxp_acc_mode=0):
+def _gemm_fxp_fake(a, b, bias, fxp_int_bits, fxp_frac_bits, fxp_acc_mode=0,
+                   b_scale=None):
     return a.new_empty((a.shape[0], b.shape[1]))
 
 

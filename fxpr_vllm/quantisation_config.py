@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import Any
 
@@ -18,8 +19,10 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.parameter import ModelWeightParameter
 
 from .library_ops import gemm_fxp
-from .config import get_runtime_config
+from .config import ACC_MODE_INT, get_runtime_config
 from .warmup import warmup_gemm, warmup_rms_norm
+
+logger = logging.getLogger("fxpr_vllm")
 
 
 class FixedPointConfig(QuantizationConfig):
@@ -69,6 +72,59 @@ class FixedPointConfig(QuantizationConfig):
         return []
 
 
+def _maybe_transform_weight(
+    w: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None:
+    """Quantise a weight once at load under FXPR_GPU_INVARIANCE instead of on
+    every forward. Returns (int8 weight, scales) for the integer accumulator, the
+    scale table for the grid accumulator, or None when the mode is off."""
+    cfg = get_runtime_config()
+    if not cfg.gpu_invariance:
+        return None
+    if cfg.fxp_acc_mode == ACC_MODE_INT:
+        # the dtype changes, so this returns a new tensor for the caller to rebind
+        from ._triton.gemm import quantise_weight_int8
+
+        return quantise_weight_int8(w)
+    from ._triton.gemm import bfp_transform_weight
+
+    _, scales = bfp_transform_weight(w)
+    logger.debug("fxpr put weight on integer grid: K=%d N=%d scales=%s",
+                 w.shape[0], w.shape[1], tuple(scales.shape))
+    return scales
+
+
+def _prepare_weight(
+    method: FixedPointLinearMethod | FixedPointEmbeddingMethod, layer: nn.Module
+) -> torch.dtype:
+    """Transform layer.weight_native for the invariant mode, record whether a scale
+    table exists, and warm gemm_fxp for the result. Returns the activation dtype,
+    which an int8 weight no longer carries."""
+    act_dtype = layer.weight_native.dtype
+    transformed = _maybe_transform_weight(layer.weight_native)
+    if isinstance(transformed, tuple):
+        # int8 arm: the weight itself is replaced, and it halves in size
+        layer.weight_native, scales = transformed
+    else:
+        scales = transformed
+    # inductor rejects a None graph input, so branch on a bool that traces as
+    # a constant instead of on the attribute.
+    method.prescaled = scales is not None
+    if scales is not None:
+        layer.weight_bfp_scale = scales
+    # warm gemm_fxp now so we don't JIT on first request, passing the scale table
+    # so warmup compiles the variant serving runs.
+    warmup_gemm(
+        layer.weight_native,
+        method.fxp_int_bits,
+        method.fxp_frac_bits,
+        method.fxp_acc_mode,
+        scales,
+        act_dtype,
+    )
+    return act_dtype
+
+
 class FixedPointLinearMethod(QuantizeMethodBase):
     def __init__(self, config: FixedPointConfig) -> None:
         self.config = config
@@ -112,16 +168,11 @@ class FixedPointLinearMethod(QuantizeMethodBase):
         del layer.weight
         layer.register_parameter("weight", None)
 
-        # warm gemm_fxp for this shape now so we don't JIT on first request.
-        warmup_gemm(
-            layer.weight_native,
-            self.fxp_int_bits,
-            self.fxp_frac_bits,
-            self.fxp_acc_mode,
-        )
+        act_dtype = _prepare_weight(self, layer)
         # warm rms_norm too; one binary per (hidden, dtype) covers all batches.
+        # An int8 weight's dtype isn't what the norm runs on, so use act_dtype.
         K = layer.weight_native.shape[0]
-        warmup_rms_norm(K, layer.weight_native.dtype, layer.weight_native.device)
+        warmup_rms_norm(K, act_dtype, layer.weight_native.device)
 
     def apply(
         self,
@@ -129,6 +180,16 @@ class FixedPointLinearMethod(QuantizeMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # the scale table only exists when prescaled is set
+        if not self.prescaled:
+            return gemm_fxp(
+                x,
+                layer.weight_native,
+                bias,
+                self.fxp_int_bits,
+                self.fxp_frac_bits,
+                self.fxp_acc_mode,
+            )
         return gemm_fxp(
             x,
             layer.weight_native,
@@ -136,6 +197,7 @@ class FixedPointLinearMethod(QuantizeMethodBase):
             self.fxp_int_bits,
             self.fxp_frac_bits,
             self.fxp_acc_mode,
+            layer.weight_bfp_scale,
         )
 
 
@@ -181,13 +243,9 @@ class FixedPointEmbeddingMethod(QuantizeMethodBase):
         with torch.no_grad():
             layer.weight_native = layer.weight.data.t().contiguous()
 
-        # warm gemm_fxp for the lm_head shape now.
-        warmup_gemm(
-            layer.weight_native,
-            self.fxp_int_bits,
-            self.fxp_frac_bits,
-            self.fxp_acc_mode,
-        )
+        # weight_native is a separate copy from layer.weight, so putting it on
+        # the integer grid leaves the embedding lookup untouched.
+        _prepare_weight(self, layer)
 
     def apply(
         self,
@@ -195,6 +253,16 @@ class FixedPointEmbeddingMethod(QuantizeMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # the scale table only exists when prescaled is set
+        if not self.prescaled:
+            return gemm_fxp(
+                x,
+                layer.weight_native,
+                bias,
+                self.fxp_int_bits,
+                self.fxp_frac_bits,
+                self.fxp_acc_mode,
+            )
         return gemm_fxp(
             x,
             layer.weight_native,
@@ -202,6 +270,7 @@ class FixedPointEmbeddingMethod(QuantizeMethodBase):
             self.fxp_int_bits,
             self.fxp_frac_bits,
             self.fxp_acc_mode,
+            layer.weight_bfp_scale,
         )
 
     def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:

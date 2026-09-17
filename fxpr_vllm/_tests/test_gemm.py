@@ -381,10 +381,11 @@ def test_gemm_grid_saturation_is_deterministic():
 
     block_k = _BLOCK_K_BY_DTYPE[dtype]
     K = 2 * block_k
-    # Each K-tile partial is block_k * 64 * 4 = 2^15 > 2^(22-8) = 2^14, so each
-    # tile clamps to exactly 2^14 and the two tiles sum to exactly 2^15.
+    # Each K-tile partial is block_k * 64 * 8 >= 2^15 > 2^(22-8) = 2^14, so each
+    # tile clamps to exactly 2^14 and the two tiles sum to exactly 2^15. 8 keeps
+    # the partial over budget for any BLOCK_K >= 64.
     a = torch.full((4, K), 64.0, device="cuda", dtype=dtype)
-    b = torch.full((K, 8), 4.0, device="cuda", dtype=dtype)
+    b = torch.full((K, 8), 8.0, device="cuda", dtype=dtype)
     expected = torch.full(
         (4, 8), float(2 ** 15), device="cuda", dtype=dtype
     )

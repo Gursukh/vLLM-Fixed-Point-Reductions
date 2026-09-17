@@ -24,6 +24,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 from ..config import ACC_MODE_FLOAT, ACC_MODE_INT
 
@@ -150,7 +151,16 @@ def float_to_fixed(
     QMAX: tl.constexpr,
     INT_DTYPE: tl.constexpr,
 ):
-    scaled = x.to(tl.float32) * SCALE
+    return fixed_from_scaled(x.to(tl.float32) * SCALE, QMIN, QMAX, INT_DTYPE)
+
+
+@triton.jit
+def fixed_from_scaled(
+    scaled,
+    QMIN: tl.constexpr,
+    QMAX: tl.constexpr,
+    INT_DTYPE: tl.constexpr,
+):
     if INT_DTYPE == tl.float32:
         # fp32 grid: clamp to the magic-RNE window (QMIN/QMAX = -/+2^22), then
         # round half-to-even onto the integer grid. The result stays fp32 in
@@ -172,3 +182,59 @@ def float_to_fixed(
 @triton.jit
 def fixed_to_float(x, INV_SCALE: tl.constexpr):
     return x.to(tl.float32) * INV_SCALE
+
+
+# ---- Cross-GPU invariance ----
+# tl.dot's fp32 accumulation order differs across architectures, so these give
+# the dot integer operands, whose sum stays exact in fp32 while |sum| <= 2^24.
+# Needs 2*BFP_BITS + log2(BLOCK_K) <= 24 and BFP_BITS within the operand dtype's
+# significand (bf16 8, fp16 11); past that bf16 loses exactness with no error.
+
+@triton.jit
+def _po2_floor(v):
+    """Largest power of two <= v by clearing the mantissa bits. Exact at every
+    input, unlike floor(log2)/exp2; v >= 0, so the mask fits a signed int32."""
+    return (v.to(tl.int32, bitcast=True) & 0x7F800000).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _bfp_scale(amax, LIMIT: tl.constexpr):
+    return tl.where(amax > 0, (LIMIT * 0.5) / _po2_floor(amax), 1.0)
+
+
+@triton.jit
+def bfp_operand_rows(x, LIMIT: tl.constexpr):
+    """Quantise the left dot operand onto an integer grid with a power-of-two
+    scale per row. Per row rather than per tile, since a tile-wide max would tie
+    a row's scale to its batch. Returns (tile, scales)."""
+    # |x * scale| <= LIMIT because amax / 2^floor(log2 amax) is in [1, 2), so no clamp.
+    xf = x.to(tl.float32)
+    scale = _bfp_scale(tl.max(tl.abs(xf), axis=1), LIMIT)
+    return libdevice.round(xf * scale[:, None]), scale
+
+
+@triton.jit
+def bfp_operand_cols(x, LIMIT: tl.constexpr):
+    xf = x.to(tl.float32)
+    scale = _bfp_scale(tl.max(tl.abs(xf), axis=0), LIMIT)
+    return libdevice.round(xf * scale[None, :]), scale
+
+
+@triton.jit
+def bfp_rescale(partial, sa, sb):
+    return partial * ((1.0 / sa)[:, None] * (1.0 / sb)[None, :])
+
+
+@triton.jit
+def bfp_rescale_to_grid(
+    partial,
+    sa,
+    sb,
+    SCALE: tl.constexpr,
+    QMIN: tl.constexpr,
+    QMAX: tl.constexpr,
+    INT_DTYPE: tl.constexpr,
+):
+    # bitwise identical to rescaling then quantising, as every factor is a power of 2
+    factor = (SCALE / sa)[:, None] * (1.0 / sb)[None, :]
+    return fixed_from_scaled(partial * factor, QMIN, QMAX, INT_DTYPE)

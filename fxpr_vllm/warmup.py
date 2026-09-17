@@ -103,6 +103,15 @@ def _do_warmup_attention(
         n_configs, max_split,
     )
 
+    # The _run() calls above also fill the launch-config cache. Timing is opt-in
+    # via FXPR_ENABLE_ATTENTION_AUTOTUNE, as tuned configs measured slower
+    # in-engine than the heuristic.
+    from ._triton.attention import _PICKED_LAUNCH
+
+    logger.info(
+        "fxpr attention launch configs cached for %d shape keys", len(_PICKED_LAUNCH)
+    )
+
 
 def warmup_rms_norm(
     hidden_size: int, dtype: torch.dtype, device: torch.device
@@ -133,7 +142,8 @@ def warmup_rms_norm(
 
 
 def warmup_gemm(
-    weight_native: torch.Tensor, int_bits: int, frac_bits: int, acc_mode: int = 0
+    weight_native: torch.Tensor, int_bits: int, frac_bits: int, acc_mode: int = 0,
+    b_scale: torch.Tensor | None = None, act_dtype: torch.dtype | None = None,
 ) -> None:
     """Compile gemm_fxp for one (K, N) weight and pick its split-K policy by
     measurement. Deduped by shape.
@@ -145,9 +155,13 @@ def warmup_gemm(
     binary.
     """
     K, N = weight_native.shape
-    dtype = weight_native.dtype
+    # An int8 weight is not the activation dtype: the int8 arm quantises the
+    # weight at load, so warmup has to be told what the layer is actually fed.
+    dtype = act_dtype or weight_native.dtype
     device = weight_native.device
-    key = (K, N, dtype, int(int_bits), int(frac_bits), int(acc_mode))
+    # b_scale picks a different kernel variant, so it belongs in the key
+    key = (K, N, dtype, int(int_bits), int(frac_bits), int(acc_mode),
+           b_scale is not None)
     if key in _gemm_warmed:
         return
     _gemm_warmed.add(key)
@@ -167,16 +181,23 @@ def warmup_gemm(
             for bias_arg in (None, bias):
                 torch.ops.fxpr.gemm_fxp(
                     a, weight_native, bias_arg, int(int_bits), int(frac_bits),
-                    int(acc_mode),
+                    int(acc_mode), b_scale,
                 )
                 torch.ops.fxpr.gemm_fxp(
                     a, weight_native, bias_arg, int(int_bits), int(frac_bits),
-                    int(acc_mode),
+                    int(acc_mode), b_scale,
                 )
+
+        # int8 has no split-K variant; its reduction is exact, so a split buys
+        # nothing the tile shape can't.
+        if weight_native.dtype == torch.int8:
+            torch.cuda.synchronize(device)
+            logger.info("fxpr gemm warmed K=%d N=%d int8 (buckets=%d)", K, N, len(_M_BUCKETS))
+            return
 
         # measure and cache the split-K choice; this also compiles its binary.
         n_split = autotune_split_k(
-            weight_native, int(int_bits), int(frac_bits), int(acc_mode)
+            weight_native, int(int_bits), int(frac_bits), int(acc_mode), b_scale
         )
 
         torch.cuda.synchronize(device)

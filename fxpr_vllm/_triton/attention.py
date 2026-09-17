@@ -16,7 +16,15 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from ..config import ACC_MODE_INT
-from .fxp import fxp_constants, float_to_fixed, fixed_to_float
+from .fxp import (
+    bfp_operand_cols,
+    bfp_operand_rows,
+    bfp_rescale,
+    bfp_rescale_to_grid,
+    fixed_to_float,
+    float_to_fixed,
+    fxp_constants,
+)
 
 
 _RCP_LN2 = 1.4426950408889634
@@ -121,6 +129,48 @@ def _qk_post(
     return scores
 
 
+@triton.jit
+def _qk_scores(q_tile, k_tile, ALLOW_TF32: tl.constexpr, GPU_INV: tl.constexpr,
+               BFP_LIMIT: tl.constexpr):
+    if GPU_INV:
+        iq, sq = bfp_operand_rows(q_tile, BFP_LIMIT)
+        ik_f, sk = bfp_operand_cols(k_tile, BFP_LIMIT)
+        scores = bfp_rescale(
+            tl.dot(iq.to(q_tile.dtype), ik_f.to(k_tile.dtype),
+                   allow_tf32=False, out_dtype=tl.float32), sq, sk)
+    else:
+        scores = tl.dot(q_tile, k_tile, allow_tf32=ALLOW_TF32, out_dtype=tl.float32)
+    return scores
+
+
+@triton.jit
+def _pv_fixed(
+    weight,
+    v_tile,
+    SCALE: tl.constexpr,
+    QMIN: tl.constexpr,
+    QMAX: tl.constexpr,
+    INT_DTYPE: tl.constexpr,
+    IO_DTYPE: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
+    GPU_INV: tl.constexpr,
+    BFP_LIMIT: tl.constexpr,
+):
+    if GPU_INV:
+        iw, sw = bfp_operand_rows(weight, BFP_LIMIT)
+        iv, sv = bfp_operand_cols(v_tile, BFP_LIMIT)
+        pv_fxp = bfp_rescale_to_grid(
+            tl.dot(iw.to(IO_DTYPE), iv.to(IO_DTYPE),
+                   allow_tf32=False, out_dtype=tl.float32),
+            sw, sv, SCALE, QMIN, QMAX, INT_DTYPE)
+    else:
+        pv = tl.dot(
+            weight.to(IO_DTYPE), v_tile, allow_tf32=ALLOW_TF32, out_dtype=tl.float32
+        )
+        pv_fxp = float_to_fixed(pv, SCALE, QMIN, QMAX, INT_DTYPE)
+    return pv_fxp
+
+
 # do_not_specialize stride_block_table_row: it depends on max_model_len, so
 # warmup and real requests differ and would trigger a recompile. It only offsets
 # a small int32 gather, so specializing it gains nothing.
@@ -169,6 +219,8 @@ def _attn_fused_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    GPU_INV: tl.constexpr,
+    BFP_LIMIT: tl.constexpr,
 ):
     """Single-kernel attention for num_splits == 1. Each program owns its
     (req, q_block, head) key range and runs both passes (row-max, then denom and
@@ -201,7 +253,11 @@ def _attn_fused_kernel(
     else:
         hi = seq_len
     if HAS_WINDOW:
-        lo = tl.maximum(0, (context_len + m_base) - window_size + 1)
+        # Snap to the BLOCK_N grid so BLOCK_M can't shift the quantisation
+        # boundary. The extra leading tiles are masked and contribute zero.
+        lo = (
+            tl.maximum(0, (context_len + m_base) - window_size + 1) // BLOCK_N
+        ) * BLOCK_N
     else:
         lo = 0
 
@@ -241,11 +297,15 @@ def _attn_fused_kernel(
         kv_base = phys * stride_k_block + slot * stride_k_slot + kv_head_index * stride_k_head
         k_ptrs = K_ptr + kv_base[None, :] + d_off[:, None]
         k_tile = tl.load(k_ptrs, mask=n_in_seq[None, :] & d_mask[:, None], other=0.0)
-        scores = tl.dot(q_tile, k_tile, allow_tf32=ALLOW_TF32, out_dtype=tl.float32)
-        scores = _qk_post(
-            scores, softmax_scale_log2, softcap_log2, alibi_slope,
-            n_off, q_abs_pos, HAS_SOFTCAP, HAS_ALIBI,
-        )
+        scores = _qk_scores(q_tile, k_tile, ALLOW_TF32, GPU_INV, BFP_LIMIT)
+        # Scale and softcap are monotonic, so they commute exactly with the max
+        # and are applied once after the loop. Alibi is position-dependent and
+        # doesn't commute, so it stays inside.
+        if HAS_ALIBI:
+            scores = _qk_post(
+                scores, softmax_scale_log2, softcap_log2, alibi_slope,
+                n_off, q_abs_pos, HAS_SOFTCAP, HAS_ALIBI,
+            )
         valid = (
             (n_off[None, :] >= key_start_row[:, None])
             & (n_off[None, :] < key_end_row[:, None])
@@ -253,6 +313,10 @@ def _attn_fused_kernel(
         )
         scores = tl.where(valid, scores, -float("inf"))
         row_max = tl.maximum(row_max, tl.max(scores, axis=1))
+    if not HAS_ALIBI:
+        row_max = row_max * softmax_scale_log2
+        if HAS_SOFTCAP:
+            row_max = softcap_log2 * libdevice.tanh(row_max / softcap_log2)
     # Invalid rows have no keys; pin to 0 so exp2 returns 0 instead of nan.
     global_max = tl.where(row_valid, row_max, 0.0)
 
@@ -271,7 +335,7 @@ def _attn_fused_kernel(
         v_base = phys * stride_v_block + slot * stride_v_slot + kv_head_index * stride_v_head
         v_ptrs = V_ptr + v_base[:, None] + d_off[None, :]
         v_tile = tl.load(v_ptrs, mask=n_in_seq[:, None] & d_mask[None, :], other=0.0)
-        scores = tl.dot(q_tile, k_tile, allow_tf32=ALLOW_TF32, out_dtype=tl.float32)
+        scores = _qk_scores(q_tile, k_tile, ALLOW_TF32, GPU_INV, BFP_LIMIT)
         scores = _qk_post(
             scores, softmax_scale_log2, softcap_log2, alibi_slope,
             n_off, q_abs_pos, HAS_SOFTCAP, HAS_ALIBI,
@@ -288,10 +352,11 @@ def _attn_fused_kernel(
         denom_acc += tl.sum(
             float_to_fixed(weight, SCALE, QMIN, QMAX, INT_DTYPE), axis=1
         ).to(INT_DTYPE)
-        pv = tl.dot(
-            weight.to(IO_DTYPE), v_tile, allow_tf32=ALLOW_TF32, out_dtype=tl.float32
+        pv_fxp = _pv_fixed(
+            weight, v_tile, SCALE, QMIN, QMAX, INT_DTYPE, IO_DTYPE, ALLOW_TF32,
+            GPU_INV, BFP_LIMIT,
         )
-        wv_acc += float_to_fixed(pv, SCALE, QMIN, QMAX, INT_DTYPE)
+        wv_acc += pv_fxp
 
     denom = tl.maximum(fixed_to_float(denom_acc, INV_SCALE), 1.0e-6)
     num = fixed_to_float(wv_acc, INV_SCALE)
@@ -344,6 +409,8 @@ def _attn_split_max_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    GPU_INV: tl.constexpr,
+    BFP_LIMIT: tl.constexpr,
 ):
     req = tl.program_id(axis=0)
     q_block = tl.program_id(axis=1)
@@ -375,7 +442,11 @@ def _attn_split_max_kernel(
     else:
         hi = seq_len
     if HAS_WINDOW:
-        lo = tl.maximum(0, (context_len + m_base) - window_size + 1)
+        # Snap to the BLOCK_N grid so BLOCK_M can't shift the quantisation
+        # boundary. The extra leading tiles are masked and contribute zero.
+        lo = (
+            tl.maximum(0, (context_len + m_base) - window_size + 1) // BLOCK_N
+        ) * BLOCK_N
     else:
         lo = 0
     chunk_start, chunk_end = _split_tile_range(lo, hi, num_splits, split_index, BLOCK_N)
@@ -418,7 +489,7 @@ def _attn_split_max_kernel(
         k_tile = tl.load(
             k_ptrs, mask=n_in_seq[None, :] & d_mask[:, None], other=0.0
         )
-        scores = tl.dot(q_tile, k_tile, allow_tf32=ALLOW_TF32, out_dtype=tl.float32)
+        scores = _qk_scores(q_tile, k_tile, ALLOW_TF32, GPU_INV, BFP_LIMIT)
         scores = _qk_post(
             scores, softmax_scale_log2, softcap_log2, alibi_slope,
             n_off, q_abs_pos, HAS_SOFTCAP, HAS_ALIBI,
@@ -502,6 +573,8 @@ def _attn_split_dv_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    GPU_INV: tl.constexpr,
+    BFP_LIMIT: tl.constexpr,
     BLOCK_S: tl.constexpr,
 ):
     req = tl.program_id(axis=0)
@@ -533,7 +606,11 @@ def _attn_split_dv_kernel(
     else:
         hi = seq_len
     if HAS_WINDOW:
-        lo = tl.maximum(0, (context_len + m_base) - window_size + 1)
+        # Snap to the BLOCK_N grid so BLOCK_M can't shift the quantisation
+        # boundary. The extra leading tiles are masked and contribute zero.
+        lo = (
+            tl.maximum(0, (context_len + m_base) - window_size + 1) // BLOCK_N
+        ) * BLOCK_N
     else:
         lo = 0
     # An empty chunk still has to hit the counter; every split must arrive or
@@ -601,7 +678,7 @@ def _attn_split_dv_kernel(
         v_ptrs = V_ptr + v_base[:, None] + d_off[None, :]
         v_tile = tl.load(v_ptrs, mask=n_in_seq[:, None] & d_mask[None, :], other=0.0)
 
-        scores = tl.dot(q_tile, k_tile, allow_tf32=ALLOW_TF32, out_dtype=tl.float32)
+        scores = _qk_scores(q_tile, k_tile, ALLOW_TF32, GPU_INV, BFP_LIMIT)
         scores = _qk_post(
             scores, softmax_scale_log2, softcap_log2, alibi_slope,
             n_off, q_abs_pos, HAS_SOFTCAP, HAS_ALIBI,
@@ -621,10 +698,11 @@ def _attn_split_dv_kernel(
         ).to(ACC_DTYPE)
         # P*V via fp32 tl.dot (fixed tile shape, so deterministic). Quantize the
         # per-tile partial; the cross-tile sum stays integer.
-        pv = tl.dot(
-            weight.to(IO_DTYPE), v_tile, allow_tf32=ALLOW_TF32, out_dtype=tl.float32
+        pv_fxp = _pv_fixed(
+            weight, v_tile, SCALE, QMIN, QMAX, INT_DTYPE, IO_DTYPE, ALLOW_TF32,
+            GPU_INV, BFP_LIMIT,
         )
-        wv_acc += float_to_fixed(pv, SCALE, QMIN, QMAX, INT_DTYPE).to(ACC_DTYPE)
+        wv_acc += pv_fxp.to(ACC_DTYPE)
 
     # Add this split into the per-(token, head) integer totals. Integer
     # atomic-add is commutative, so the cross-split reduction is order-free.
@@ -663,14 +741,126 @@ def _attn_split_dv_kernel(
     tl.store(o_ptrs, out.to(IO_DTYPE), mask=is_last[:, None] & d_mask[None, :])
 
 
-def _pick_launch(max_query_len: int) -> tuple[int, int, int]:
-    """Return (BLOCK_M, num_warps, num_stages) for the attention kernels.
-    BLOCK_M stays small because the [BLOCK_M, BLOCK_D] integer wv accumulator
-    dominates register pressure; decode (one query row) uses 16, the tl.dot
-    minimum."""
+# BLOCK_M, num_warps and num_stages are numerically inert, so they can be picked
+# from a batch-dependent key. BLOCK_N is the quantisation boundary and stays
+# pinned per dtype in _BLOCK_N_BY_DTYPE.
+_LAUNCH_CANDIDATES: tuple[tuple[int, int, int], ...] = (
+    (16, 4, 2), (16, 8, 2), (32, 4, 2), (32, 8, 2), (64, 8, 2), (128, 8, 2),
+)
+
+# Coarse buckets bound the cache so a new token count doesn't re-tune.
+_TOKEN_BUCKETS: tuple[int, ...] = (1, 16, 64, 256, 1024, 4096, 16384)
+_REQ_BUCKETS: tuple[int, ...] = (1, 8, 64, 256)
+_KV_BUCKETS: tuple[int, ...] = (16, 64, 256, 1024, 4096)
+
+# winning launch config per shape key
+_PICKED_LAUNCH: dict[tuple, tuple[int, int, int]] = {}
+_FORCE_LAUNCH: tuple[int, int, int] | None = None
+
+# Cold-path timing budget, kept small because it runs inside a live call.
+_LAUNCH_TUNE_WARM = 2
+_LAUNCH_TUNE_ITERS = 5
+_LAUNCH_TUNE_REPS = 3
+_LAUNCH_TUNE_MARGIN = 0.02   # must beat the heuristic by 2% to displace it
+
+
+def _bucket(value: int, buckets: tuple[int, ...]) -> int:
+    for b in buckets:
+        if value <= b:
+            return b
+    return buckets[-1]
+
+
+def _launch_key(
+    num_tokens: int,
+    num_requests: int,
+    num_kv_tiles: int,
+    num_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+) -> tuple:
+    return (_bucket(max(1, int(num_tokens)), _TOKEN_BUCKETS),
+            _bucket(max(1, int(num_requests)), _REQ_BUCKETS),
+            _bucket(max(1, int(num_kv_tiles)), _KV_BUCKETS),
+            int(num_heads), int(head_dim), dtype)
+
+
+def _heuristic_launch(max_query_len: int) -> tuple[int, int, int]:
+    """Config used until this shape has been measured. BLOCK_M stays small
+    because the [BLOCK_M, BLOCK_D] integer wv accumulator dominates register
+    pressure; decode (one query row) uses 16, the tl.dot minimum."""
     if max_query_len <= 1:
         return 16, 4, 2
     return 32, 8, 2
+
+
+def _time_launch_candidates(
+    args: tuple, device: torch.device
+) -> dict[tuple[int, int, int], float]:
+    """Time each candidate by re-running the whole launcher on this call's
+    tensors. Replaying the kernels alone would reuse the split path's scratch and
+    corrupt its atomic adds. _FORCE_LAUNCH stops the recursion re-entering tuning."""
+    global _FORCE_LAUNCH
+    start, end = torch.cuda.Event(True), torch.cuda.Event(True)
+    times: dict[tuple[int, int, int], float] = {}
+    try:
+        for cfg in _LAUNCH_CANDIDATES:
+            _FORCE_LAUNCH = cfg
+            try:
+                for _ in range(_LAUNCH_TUNE_WARM):
+                    unified_attention_fxp_run(*args)
+                torch.cuda.synchronize(device)
+                per_call = []
+                for _ in range(_LAUNCH_TUNE_REPS):
+                    start.record()
+                    for _ in range(_LAUNCH_TUNE_ITERS):
+                        unified_attention_fxp_run(*args)
+                    end.record()
+                    end.synchronize()
+                    per_call.append(start.elapsed_time(end) / _LAUNCH_TUNE_ITERS)
+                # min, not median: timing noise is one-sided, so the minimum is
+                # the better estimator of a config's true cost.
+                times[cfg] = min(per_call)
+            except Exception:  # noqa: BLE001 - config too big for this GPU
+                continue
+    finally:
+        _FORCE_LAUNCH = None
+    return times
+
+
+def _pick_launch(
+    key: tuple, max_query_len: int, args: tuple, device: torch.device
+) -> tuple[int, int, int]:
+    """Return (BLOCK_M, num_warps, num_stages), tuning this shape on a cache miss.
+    Every candidate gives the same bits, so this only changes speed."""
+    if _FORCE_LAUNCH is not None:
+        return _FORCE_LAUNCH
+    picked = _PICKED_LAUNCH.get(key)
+    if picked is not None:
+        return picked
+
+    fallback = _heuristic_launch(max_query_len)
+    # Timing needs a sync, which is illegal mid-capture. Warmup has already
+    # cached the shapes capture replays.
+    if torch.cuda.is_current_stream_capturing():
+        return fallback
+    # Off by default: on Qwen3-14B/Blackwell the tuned configs ran 1.28x slower
+    # in-engine despite being faster standalone, as a larger BLOCK_M costs
+    # occupancy once attention shares the GPU with the GEMMs.
+    from ..config import get_runtime_config
+    if not get_runtime_config().enable_attention_autotune:
+        return fallback
+
+    times = _time_launch_candidates(args, device)
+    if not times:
+        return fallback
+    best = min(times, key=times.__getitem__)
+    # Hysteresis: keep the heuristic unless the winner clears it by a real
+    # margin, so run-to-run noise cannot flip the choice.
+    if fallback in times and times[best] > times[fallback] * (1.0 - _LAUNCH_TUNE_MARGIN):
+        best = fallback
+    _PICKED_LAUNCH[key] = best
+    return best
 
 
 def _pick_num_splits(
@@ -769,17 +959,30 @@ def unified_attention_fxp_run(
         # Triton needs a real tensor here; it's only read under HAS_ALIBI.
         alibi = q
 
-    block_m, num_warps, num_stages = _pick_launch(int(max_query_len))
     block_n = _BLOCK_N_BY_DTYPE[q.dtype]
+    from .gemm import _gpu_invariant_params
+    gpu_inv, bfp_limit = _gpu_invariant_params(q.dtype, block_n)
     block_d = max(_next_pow2(head_dim), 16)
-    num_q_blocks = max(1, triton.cdiv(max(1, int(max_query_len)), block_m))
 
     # Estimate KV tiles from the block-table width. block_table is
     # (num_requests, max_blocks_per_seq), so max_blocks_per_seq * page_size is an
     # upper bound on context length. It's a host-side shape (no device sync) and
-    # stays fixed across a graph capture, which is what the split needs.
+    # stays fixed across a graph capture, which is what the split needs. It
+    # feeds the launch cache key, so it comes first.
     max_kv_blocks = block_table.shape[1] if block_table.dim() == 2 else 0
     num_kv_tiles = triton.cdiv(max(1, max_kv_blocks * page_size), block_n)
+
+    launch_key = _launch_key(q.shape[0], num_requests, num_kv_tiles,
+                             num_heads, head_dim, q.dtype)
+    block_m, num_warps, num_stages = _pick_launch(
+        launch_key,
+        int(max_query_len),
+        (q, kv_cache, o, query_start_loc, seq_lens, block_table, max_query_len,
+         alibi_slopes, is_causal, softmax_scale, fxp_int_bits, fxp_frac_bits,
+         logit_softcap, window_size, num_kv_splits, acc_mode),
+        q.device,
+    )
+    num_q_blocks = max(1, triton.cdiv(max(1, int(max_query_len)), block_m))
 
     effective_splits = _pick_num_splits(
         int(num_kv_splits), int(num_requests), int(num_q_blocks),
@@ -840,6 +1043,8 @@ def unified_attention_fxp_run(
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_D=block_d,
+            GPU_INV=gpu_inv,
+            BFP_LIMIT=bfp_limit,
             num_warps=num_warps,
             num_stages=num_stages,
         )
@@ -908,6 +1113,8 @@ def unified_attention_fxp_run(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_D=block_d,
+        GPU_INV=gpu_inv,
+        BFP_LIMIT=bfp_limit,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -969,6 +1176,8 @@ def unified_attention_fxp_run(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_D=block_d,
+        GPU_INV=gpu_inv,
+        BFP_LIMIT=bfp_limit,
         BLOCK_S=block_s,
         num_warps=num_warps,
         num_stages=num_stages,

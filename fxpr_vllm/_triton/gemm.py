@@ -7,27 +7,34 @@ problem is tiled or split.
 
 from __future__ import annotations
 
+import math
+import os
 import statistics
 
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 from ..config import ACC_MODE_INT
-from .fxp import fxp_constants, float_to_fixed, fixed_to_float
+from .fxp import (
+    _bfp_scale,
+    fixed_from_scaled,
+    fixed_to_float,
+    float_to_fixed,
+    fxp_constants,
+)
 
 
 # BLOCK_K is the determinism granularity: each kernel quantises one fp32 tl.dot
 # partial per BLOCK_K chunk, and both kernels must share it so their int sums
 # bit-match (a token routes through either kernel depending on batch size).
-# Bumped from 32/16 to 128/64 so fewer, larger tl.dot calls amortise the
-# cvt.rni.sat + add, roughly 4x fewer quantise sweeps. Safe for int32/frac16:
-# float_to_fixed only saturates above abs(partial) > 32768 and a BLOCK_K-wide
-# partial is O(1..100). fp32 stays 64 - its tiles are 2x the bytes so 128 won't
-# fit shared memory.
+# 64 for every dtype: it also sets the shared memory per pipeline stage, and 128
+# left Blackwell room for only 2 stages (64 gives +10.8 pp at M >= 512, +4.2 pp
+# on L4). Safe for int32/frac16, as a BLOCK_K-wide partial is O(1..100).
 _BLOCK_K_BY_DTYPE = {
-    torch.float16: 128,
-    torch.bfloat16: 128,
+    torch.float16: 64,
+    torch.bfloat16: 64,
     torch.float32: 64,
 }
 _SUPPORTED_DTYPES = tuple(_BLOCK_K_BY_DTYPE.keys())
@@ -130,6 +137,8 @@ def _gemm_kernel(
     stride_bn,
     stride_cm,
     stride_cn,
+    bs_ptr,
+    as_ptr,
     SCALE: tl.constexpr,
     INV_SCALE: tl.constexpr,
     QMIN: tl.constexpr,
@@ -141,6 +150,9 @@ def _gemm_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    GPU_INV: tl.constexpr,
+    FUSE_GRID: tl.constexpr,
+    BFP_LIMIT: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     NUM_SMS: tl.constexpr,  # launched grid size = persistent loop stride
 ):
@@ -171,14 +183,37 @@ def _gemm_kernel(
         a_ptrs = a_ptr + offs_am[:, None] * stride_am + offs_k0[None, :] * stride_ak
         b_ptrs = b_ptr + offs_k0[:, None] * stride_bk + offs_bn[None, :] * stride_bn
 
+        # The operand scales span the reduction, so the correction is hoisted out
+        # of the K loop. Fusing it into one tile spills registers past ~8K elements.
+        if GPU_INV:
+            row_f = SCALE / tl.load(as_ptr + offs_am)
+            col_f = 1.0 / tl.load(bs_ptr + offs_bn)
+        else:
+            row_f = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            col_f = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        if GPU_INV and FUSE_GRID:
+            GRID = row_f[:, None] * col_f[None, :]
+        else:
+            GRID = tl.zeros((1, 1), dtype=tl.float32)
+
         fxp_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=INT_DTYPE)
         for ki in range(k_tiles):
             k_mask = offs_k_for_mask < K - ki * BLOCK_K
             a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
             b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
 
-            partial = tl.dot(a, b, allow_tf32=ALLOW_TF32, out_dtype=tl.float32)
-            fxp_acc += float_to_fixed(partial, SCALE, QMIN, QMAX, INT_DTYPE)
+            if GPU_INV:
+                # integer operands make the sum exact, so accumulation order
+                # can't reach the result
+                partial = tl.dot(a, b, allow_tf32=False, out_dtype=tl.float32)
+                if FUSE_GRID:
+                    scaled = partial * GRID
+                else:
+                    scaled = partial * row_f[:, None] * col_f[None, :]
+                fxp_acc += fixed_from_scaled(scaled, QMIN, QMAX, INT_DTYPE)
+            else:
+                partial = tl.dot(a, b, allow_tf32=ALLOW_TF32, out_dtype=tl.float32)
+                fxp_acc += float_to_fixed(partial, SCALE, QMIN, QMAX, INT_DTYPE)
 
             a_ptrs += BLOCK_K * stride_ak
             b_ptrs += BLOCK_K * stride_bk
@@ -219,6 +254,8 @@ def _gemm_splitk_kernel(
     stride_cin,
     stride_cm,
     stride_cn,
+    bs_ptr,
+    as_ptr,
     num_k_tiles,
     SCALE: tl.constexpr,
     INV_SCALE: tl.constexpr,
@@ -231,6 +268,9 @@ def _gemm_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    GPU_INV: tl.constexpr,
+    FUSE_GRID: tl.constexpr,
+    BFP_LIMIT: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     SPLIT_K,
     NUM_SMS: tl.constexpr,
@@ -272,14 +312,37 @@ def _gemm_splitk_kernel(
         adv_ak = BLOCK_K * SPLIT_K * stride_ak
         adv_bk = BLOCK_K * SPLIT_K * stride_bk
 
+        # The operand scales span the reduction, so the correction is hoisted out
+        # of the K loop. Fusing it into one tile spills registers past ~8K elements.
+        if GPU_INV:
+            row_f = SCALE / tl.load(as_ptr + offs_am)
+            col_f = 1.0 / tl.load(bs_ptr + offs_bn)
+        else:
+            row_f = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            col_f = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        if GPU_INV and FUSE_GRID:
+            GRID = row_f[:, None] * col_f[None, :]
+        else:
+            GRID = tl.zeros((1, 1), dtype=tl.float32)
+
         fxp_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=INT_DTYPE)
         for ki in range(pid_k, num_k_tiles, SPLIT_K):
             k_mask = offs_k_for_mask < K - ki * BLOCK_K
             a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
             b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
 
-            partial = tl.dot(a, b, allow_tf32=ALLOW_TF32, out_dtype=tl.float32)
-            fxp_acc += float_to_fixed(partial, SCALE, QMIN, QMAX, INT_DTYPE)
+            if GPU_INV:
+                # integer operands make the sum exact, so accumulation order
+                # can't reach the result
+                partial = tl.dot(a, b, allow_tf32=False, out_dtype=tl.float32)
+                if FUSE_GRID:
+                    scaled = partial * GRID
+                else:
+                    scaled = partial * row_f[:, None] * col_f[None, :]
+                fxp_acc += fixed_from_scaled(scaled, QMIN, QMAX, INT_DTYPE)
+            else:
+                partial = tl.dot(a, b, allow_tf32=ALLOW_TF32, out_dtype=tl.float32)
+                fxp_acc += float_to_fixed(partial, SCALE, QMIN, QMAX, INT_DTYPE)
 
             a_ptrs += adv_ak
             b_ptrs += adv_bk
@@ -408,10 +471,484 @@ def _resolve_split_k(
     return split
 
 
+# Past this many output elements, fusing the correction into one tile costs more
+# in registers than it saves (128x64 fits, 128x128 doesn't).
+_FUSE_GRID_MAX_TILE = 8192
+
+
 # Coarse pow2-ish buckets bound the autotune cache. Without them the tuner would
 # re-evaluate per request-size M, spiking TTFT on misses. Spans decode (1..256)
 # and prefill (up to a few k tokens).
 _M_BUCKETS: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
+
+
+# Operand significand widths: an integer wider than this is not representable in
+# the operand dtype, which breaks exactness silently.
+_BFP_SIGNIFICAND = {torch.bfloat16: 8, torch.float16: 11}
+
+
+def _gpu_invariant_params(dtype: torch.dtype, block_k: int) -> tuple[bool, float]:
+    """(enabled, operand limit) for the cross-GPU-invariant dot, using the widest
+    operand that fits both the sum budget and the dtype's significand. Raises
+    rather than silently losing exactness."""
+    from ..config import get_runtime_config
+    if not get_runtime_config().gpu_invariance:
+        return False, 0.0
+    sig = _BFP_SIGNIFICAND.get(dtype)
+    if sig is None:
+        raise RuntimeError(
+            f"FXPR_GPU_INVARIANCE: unsupported operand dtype {dtype}; "
+            "only float16 and bfloat16 can hold exact integer operands"
+        )
+    budget = (24 - int(math.log2(block_k))) // 2      # sum budget
+    bits = min(sig, budget)
+    if bits < 4:
+        raise RuntimeError(
+            f"FXPR_GPU_INVARIANCE: BLOCK_K={block_k} leaves only {bits} operand "
+            "bits; exactness would cost more accuracy than the mode is worth"
+        )
+    return True, float(1 << bits)
+
+
+@triton.jit
+def _bfp_weight_kernel(
+    w_ptr,
+    iw_ptr,
+    bs_ptr,
+    K,
+    N,
+    stride_wk,
+    stride_wn,
+    stride_iwk,
+    stride_iwn,
+    BFP_LIMIT: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_in = offs_n < N
+
+    amax = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for ki in range(tl.cdiv(K, BLOCK_K)):
+        offs_k = ki * BLOCK_K + tl.arange(0, BLOCK_K)
+        w = tl.load(
+            w_ptr + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn,
+            mask=(offs_k < K)[:, None] & n_in[None, :],
+            other=0.0,
+        )
+        amax = tl.maximum(amax, tl.max(tl.abs(w.to(tl.float32)), axis=0))
+    scale = _bfp_scale(amax, BFP_LIMIT)
+
+    for ki in range(tl.cdiv(K, BLOCK_K)):
+        offs_k = ki * BLOCK_K + tl.arange(0, BLOCK_K)
+        m = (offs_k < K)[:, None] & n_in[None, :]
+        w = tl.load(
+            w_ptr + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn,
+            mask=m, other=0.0,
+        )
+        iw = libdevice.round(w.to(tl.float32) * scale[None, :])
+        tl.store(
+            iw_ptr + offs_k[:, None] * stride_iwk + offs_n[None, :] * stride_iwn,
+            iw.to(iw_ptr.dtype.element_ty), mask=m,
+        )
+    tl.store(bs_ptr + offs_n, scale, mask=n_in)
+
+
+def bfp_transform_weight(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rewrite a (K, N) weight onto its integer grid in place at load, returning
+    it and one scale per column."""
+    if w.ndim != 2:
+        raise ValueError(f"expected a 2-D (K, N) weight, got shape {tuple(w.shape)}")
+    block_k = _BLOCK_K_BY_DTYPE[w.dtype]
+    gpu_inv, bfp_limit = _gpu_invariant_params(w.dtype, block_k)
+    if not gpu_inv:
+        raise RuntimeError("bfp_transform_weight is only valid under FXPR_GPU_INVARIANCE")
+
+    K, N = w.shape
+    scales = torch.empty((N,), device=w.device, dtype=torch.float32)
+    # Write to a fresh buffer, then copy back: the kernel reads whole tiles, so
+    # writing over its own input would race across programs.
+    iw = torch.empty_like(w)
+    block_n = 64
+    _bfp_weight_kernel[(triton.cdiv(N, block_n),)](
+        w, iw, scales,
+        K, N,
+        w.stride(0), w.stride(1),
+        iw.stride(0), iw.stride(1),
+        BFP_LIMIT=bfp_limit, BLOCK_K=block_k, BLOCK_N=block_n,
+    )
+    w.copy_(iw)
+    return w, scales
+
+
+@triton.jit
+def _bfp_rowmax_kernel(
+    x_ptr,
+    amax_ptr,
+    M,
+    K,
+    stride_xm,
+    stride_xk,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Row maxima of |x| over a grid covering both axes, combined with an atomic
+    max on the int32 bit pattern, whose order matches float order for x >= 0."""
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    m_in = offs_m < M
+    x = tl.load(
+        x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
+        mask=m_in[:, None] & (offs_k < K)[None, :],
+        other=0.0,
+    )
+    tile_max = tl.max(tl.abs(x.to(tl.float32)), axis=1)
+    tl.atomic_max(amax_ptr + offs_m, tile_max.to(tl.int32, bitcast=True), mask=m_in)
+
+
+@triton.jit
+def _bfp_activation_kernel(
+    x_ptr,
+    ix_ptr,
+    as_ptr,
+    amax_ptr,
+    M,
+    K,
+    stride_xm,
+    stride_xk,
+    stride_ixm,
+    stride_ixk,
+    BFP_LIMIT: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    m_in = offs_m < M
+    mask = m_in[:, None] & (offs_k < K)[None, :]
+
+    amax = tl.load(amax_ptr + offs_m, mask=m_in, other=0).to(tl.float32, bitcast=True)
+    scale = _bfp_scale(amax, BFP_LIMIT)
+    x = tl.load(
+        x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
+        mask=mask, other=0.0,
+    )
+    ix = libdevice.round(x.to(tl.float32) * scale[:, None])
+    tl.store(
+        ix_ptr + offs_m[:, None] * stride_ixm + offs_k[None, :] * stride_ixk,
+        ix.to(ix_ptr.dtype.element_ty), mask=mask,
+    )
+    if pid_k == 0:
+        tl.store(as_ptr + offs_m, scale, mask=m_in)
+
+
+def bfp_transform_activation(
+    x: torch.Tensor, bfp_limit: float, block_k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    M, K = x.shape
+    ix = torch.empty_like(x)
+    scales = torch.empty((M,), device=x.device, dtype=torch.float32)
+    amax = torch.zeros((M,), device=x.device, dtype=torch.int32)
+    block_m = 64
+    grid = (triton.cdiv(M, block_m), triton.cdiv(K, block_k))
+    _bfp_rowmax_kernel[grid](
+        x, amax, M, K, x.stride(0), x.stride(1),
+        BLOCK_M=block_m, BLOCK_K=block_k,
+    )
+    _bfp_activation_kernel[grid](
+        x, ix, scales, amax,
+        M, K,
+        x.stride(0), x.stride(1),
+        ix.stride(0), ix.stride(1),
+        BFP_LIMIT=bfp_limit, BLOCK_M=block_m, BLOCK_K=block_k,
+    )
+    return ix, scales
+
+
+# ---- int8 path ----
+# int8 x int8 into int32 is exact, so the whole reduction lives in one accumulator
+# with no per-chunk quantisation and BLOCK_K is not numerically live. The worst
+# case, K * 127^2, is 66M at K=4096, well inside int32.
+
+INT8_MAX = 127.0
+# kernels can only read constexpr globals
+_INT8_MAX = tl.constexpr(127.0)
+_INT16_MAX = tl.constexpr(32767.0)  # 15 bits of magnitude across two limbs
+
+
+def _int8_limbs() -> int:
+    """Activation limbs for the int8 path. FXPR_INT8_LIMBS=2 adds a second limb
+    for ~16-bit precision (+1.4 GSM8K on Qwen3-0.6B) at the cost of a second
+    matmul."""
+    return 2 if os.getenv("FXPR_INT8_LIMBS") == "2" else 1
+
+
+@triton.jit
+def _quantise_int8_act_kernel(
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    amax_ptr,
+    M,
+    K,
+    stride_xm,
+    stride_xk,
+    stride_qm,
+    stride_qk,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Symmetric per-row int8 from precomputed row maxima. The scale needn't be a
+    power of two, since this path rescales once after an exact reduction."""
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    m_in = offs_m < M
+    mask = m_in[:, None] & (offs_k < K)[None, :]
+
+    amax = tl.load(amax_ptr + offs_m, mask=m_in, other=0).to(tl.float32, bitcast=True)
+    to_int = tl.where(amax > 0, _INT8_MAX / amax, 0.0)
+    x = tl.load(
+        x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
+        mask=mask, other=0.0,
+    )
+    q = libdevice.round(x.to(tl.float32) * to_int[:, None])
+    q = tl.minimum(tl.maximum(q, -_INT8_MAX), _INT8_MAX)
+    tl.store(
+        q_ptr + offs_m[:, None] * stride_qm + offs_k[None, :] * stride_qk,
+        q.to(tl.int8), mask=mask,
+    )
+    if pid_k == 0:
+        # store the dequantisation scale
+        tl.store(s_ptr + offs_m, tl.where(amax > 0, amax / _INT8_MAX, 0.0), mask=m_in)
+
+
+@triton.jit
+def _quantise_int8x2_act_kernel(
+    x_ptr,
+    hi_ptr,
+    lo_ptr,
+    s_ptr,
+    amax_ptr,
+    M,
+    K,
+    stride_xm,
+    stride_xk,
+    stride_qm,
+    stride_qk,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Split a 16-bit per-row quantised activation into two int8 limbs,
+    x ~ (hi * 256 + lo) * scale. Each limb's product is exact in int32 and the
+    recombination is a shift and an add, so the result stays order-free."""
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    m_in = offs_m < M
+    mask = m_in[:, None] & (offs_k < K)[None, :]
+
+    amax = tl.load(amax_ptr + offs_m, mask=m_in, other=0).to(tl.float32, bitcast=True)
+    # 15 bits of magnitude plus sign: hi in [-128,127], lo in [-128,127]
+    to_int = tl.where(amax > 0, _INT16_MAX / amax, 0.0)
+    x = tl.load(
+        x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
+        mask=mask, other=0.0,
+    )
+    q = libdevice.round(x.to(tl.float32) * to_int[:, None])
+    q = tl.minimum(tl.maximum(q, -_INT16_MAX), _INT16_MAX)
+    hi = libdevice.round(q / 256.0)
+    hi = tl.minimum(tl.maximum(hi, -128.0), 127.0)
+    lo = q - hi * 256.0                     # exact; lands in [-128, 127]
+    lo = tl.minimum(tl.maximum(lo, -128.0), 127.0)
+    base = offs_m[:, None] * stride_qm + offs_k[None, :] * stride_qk
+    tl.store(hi_ptr + base, hi.to(tl.int8), mask=mask)
+    tl.store(lo_ptr + base, lo.to(tl.int8), mask=mask)
+    if pid_k == 0:
+        tl.store(s_ptr + offs_m, tl.where(amax > 0, amax / _INT16_MAX, 0.0), mask=m_in)
+
+
+def quantise_activation_int8x2(
+    x: torch.Tensor, block_k: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    M, K = x.shape
+    hi = torch.empty((M, K), device=x.device, dtype=torch.int8)
+    lo = torch.empty((M, K), device=x.device, dtype=torch.int8)
+    scales = torch.empty((M,), device=x.device, dtype=torch.float32)
+    amax = torch.zeros((M,), device=x.device, dtype=torch.int32)
+    block_m = 64
+    grid = (triton.cdiv(M, block_m), triton.cdiv(K, block_k))
+    _bfp_rowmax_kernel[grid](
+        x, amax, M, K, x.stride(0), x.stride(1),
+        BLOCK_M=block_m, BLOCK_K=block_k,
+    )
+    _quantise_int8x2_act_kernel[grid](
+        x, hi, lo, scales, amax, M, K,
+        x.stride(0), x.stride(1), hi.stride(0), hi.stride(1),
+        BLOCK_M=block_m, BLOCK_K=block_k,
+    )
+    return hi, lo, scales
+
+
+def quantise_activation_int8(
+    x: torch.Tensor, block_k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    M, K = x.shape
+    q = torch.empty((M, K), device=x.device, dtype=torch.int8)
+    scales = torch.empty((M,), device=x.device, dtype=torch.float32)
+    amax = torch.zeros((M,), device=x.device, dtype=torch.int32)
+    block_m = 64
+    grid = (triton.cdiv(M, block_m), triton.cdiv(K, block_k))
+    _bfp_rowmax_kernel[grid](
+        x, amax, M, K, x.stride(0), x.stride(1),
+        BLOCK_M=block_m, BLOCK_K=block_k,
+    )
+    _quantise_int8_act_kernel[grid](
+        x, q, scales, amax, M, K,
+        x.stride(0), x.stride(1), q.stride(0), q.stride(1),
+        BLOCK_M=block_m, BLOCK_K=block_k,
+    )
+    return q, scales
+
+
+def quantise_weight_int8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """(int8 weight, per-column fp32 dequant scale) for a (K, N) weight, quantised
+    symmetrically per output channel once at load."""
+    amax = w.abs().amax(dim=0).to(torch.float32)
+    to_int = torch.where(amax > 0, INT8_MAX / amax, torch.zeros_like(amax))
+    q = torch.round(w.to(torch.float32) * to_int[None, :]).clamp_(-INT8_MAX, INT8_MAX)
+    scales = torch.where(amax > 0, amax / INT8_MAX, torch.zeros_like(amax))
+    return q.to(torch.int8).contiguous(), scales.contiguous()
+
+
+@triton.jit(
+    do_not_specialize=["M", "M_bucket"],
+    do_not_specialize_on_alignment=["M", "M_bucket"],
+)
+def _gemm_int8_kernel(
+    a_ptr,
+    alo_ptr,
+    b_ptr,
+    bias_ptr,
+    c_ptr,
+    as_ptr,
+    bs_ptr,
+    M,
+    N,
+    K,
+    M_bucket,  # autotune key only, ignored in body
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    IO_DTYPE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    TWO_LIMB: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    NUM_SMS: tl.constexpr,
+):
+    """int8 GEMM with an exact int32 reduction and a single rescale, so no launch
+    parameter is numerically live."""
+    start_pid = tl.program_id(axis=0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    k_tiles = tl.cdiv(K, BLOCK_K)
+    num_tiles = num_pid_m * num_pid_n
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    offs_k_for_mask = tl.arange(0, BLOCK_K)
+
+    for tile_id in tl.range(start_pid, num_tiles, NUM_SMS, flatten=True):
+        pid_m, pid_n = _compute_pid(tile_id, num_pid_in_group, num_pid_m, GROUP_SIZE_M)
+        offs_m_raw = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n_raw = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_am = tl.where(offs_m_raw < M, offs_m_raw, 0)
+        offs_bn = tl.where(offs_n_raw < N, offs_n_raw, 0)
+        offs_am = tl.max_contiguous(tl.multiple_of(offs_am, BLOCK_M), BLOCK_M)
+        offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_N), BLOCK_N)
+
+        offs_k0 = tl.arange(0, BLOCK_K)
+        a_ptrs = a_ptr + offs_am[:, None] * stride_am + offs_k0[None, :] * stride_ak
+        alo_ptrs = alo_ptr + offs_am[:, None] * stride_am + offs_k0[None, :] * stride_ak
+        b_ptrs = b_ptr + offs_k0[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+        acc_lo = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+        for ki in range(k_tiles):
+            k_mask = offs_k_for_mask < K - ki * BLOCK_K
+            a = tl.load(a_ptrs, mask=k_mask[None, :], other=0)
+            b = tl.load(b_ptrs, mask=k_mask[:, None], other=0)
+            acc += tl.dot(a, b, out_dtype=tl.int32)
+            if TWO_LIMB:
+                # second limb against the same weight, also exact
+                a_lo = tl.load(alo_ptrs, mask=k_mask[None, :], other=0)
+                acc_lo += tl.dot(a_lo, b, out_dtype=tl.int32)
+                alo_ptrs += BLOCK_K * stride_ak
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+
+        # The fp32 combine can't hold the accumulator exactly past 2^24, but the
+        # conversion is deterministic and its error is far below the operands'.
+        sa = tl.load(as_ptr + offs_am)
+        sb = tl.load(bs_ptr + offs_bn)
+        if TWO_LIMB:
+            total = acc.to(tl.float32) * 256.0 + acc_lo.to(tl.float32)
+        else:
+            total = acc.to(tl.float32)
+        c_fp32 = total * sa[:, None] * sb[None, :]
+        if HAS_BIAS:
+            c_fp32 += tl.load(
+                bias_ptr + offs_n_raw, mask=offs_n_raw < N, other=0.0
+            ).to(tl.float32)[None, :]
+        c_ptrs = c_ptr + offs_m_raw[:, None] * stride_cm + offs_n_raw[None, :] * stride_cn
+        tl.store(
+            c_ptrs, c_fp32.to(IO_DTYPE),
+            mask=(offs_m_raw[:, None] < M) & (offs_n_raw[None, :] < N),
+        )
+
+
+def _gemm_int8_launch(
+    qa: torch.Tensor,
+    qa_lo: torch.Tensor | None,
+    qb: torch.Tensor,
+    bias: torch.Tensor | None,
+    c: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+    io_dtype: tl.dtype,
+    num_sms: int,
+) -> None:
+    # fixed configs for now; every launch parameter is numerically inert here
+    block_m, block_n, block_k = (64, 128, 128) if M <= 64 else (128, 128, 64)
+    num_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    grid = (min(num_sms * _BLOCKS_PER_SM, num_tiles),)
+    _gemm_int8_kernel[grid](
+        qa, qa_lo if qa_lo is not None else qa, qb, bias if bias is not None else c, c,
+        a_scale, b_scale,
+        M, N, K, _bucket_m(M),
+        qa.stride(0), qa.stride(1),
+        qb.stride(0), qb.stride(1),
+        c.stride(0), c.stride(1),
+        IO_DTYPE=io_dtype, HAS_BIAS=bias is not None,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
+        TWO_LIMB=qa_lo is not None,
+        GROUP_SIZE_M=8, NUM_SMS=min(num_sms * _BLOCKS_PER_SM, num_tiles),
+        num_warps=8, num_stages=3,
+    )
 
 
 def _bucket_m(M: int) -> int:
@@ -438,6 +975,23 @@ def _bucket_m(M: int) -> int:
 #   (BM=128, BN=128): per_stage=64 KB; ns=2 ->128 KB (A100+), ns=3 ->192 KB (H100)
 #   (BM=256, BN=128): per_stage=96 KB; ns=2 ->192 KB (H100+)
 _AUTOTUNE_CONFIGS = [
+    # ---- Large-M (prefill / saturated decode): only fit SMEM at BLOCK_K=64 ----
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 128, "GROUP_SIZE_M": 8},
+        num_warps=4, num_stages=4,
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 256, "GROUP_SIZE_M": 8},
+        num_warps=8, num_stages=3,
+    ),
+    triton.Config(
+        {"BLOCK_M": 256, "BLOCK_N": 128, "GROUP_SIZE_M": 8},
+        num_warps=8, num_stages=3,
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 128, "GROUP_SIZE_M": 8},
+        num_warps=8, num_stages=4,
+    ),
     # ---- Skinny-M (decode, lm_head): tiny BM ----
     triton.Config(
         {"BLOCK_M": 16, "BLOCK_N": 64, "GROUP_SIZE_M": 8},
@@ -539,6 +1093,20 @@ _AUTOTUNE_CONFIGS = [
     ),
 ]
 
+# Diagnostic only: FXPR_WIDE_AUTOTUNE=1 swaps in a full grid to test whether the
+# shipped list caps large-M throughput. Slow; not for production.
+if os.environ.get("FXPR_WIDE_AUTOTUNE") == "1":
+    _AUTOTUNE_CONFIGS = [
+        triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "GROUP_SIZE_M": g},
+                      num_warps=w, num_stages=st)
+        for bm, bn in ((16, 64), (16, 128), (16, 256), (32, 64), (32, 128), (32, 256),
+                       (64, 64), (64, 128), (64, 256), (128, 64), (128, 128),
+                       (128, 256), (256, 64), (256, 128))
+        for g in (1, 8)
+        for w in (2, 4, 8)
+        for st in (2, 3, 4, 5)
+    ]
+
 
 # Autotuner injects BLOCK_M/BLOCK_N/GROUP_SIZE_M + num_warps/num_stages from the
 # Config it picks for (M_bucket, N, K). The Config space is a superset of the
@@ -556,7 +1124,8 @@ def _prune_low_occupancy_configs(configs, nargs, **_kwargs):
     legitimately wants fewer warps, so this only triggers for prefill shapes."""
     m_bucket = nargs.get("M_bucket", 0)
     if m_bucket >= 2048:
-        filtered = [c for c in configs if c.num_warps >= 8]
+        # w4/s4 beats w8/s2 at large M with BLOCK_K=64, so keep deep pipelines too
+        filtered = [c for c in configs if c.num_warps >= 8 or c.num_stages >= 4]
         if filtered:
             return filtered
     return configs
@@ -602,6 +1171,7 @@ def gemm_fxp_run(
     int_bits: int,
     fxp_frac_bits: int,
     acc_mode: int = ACC_MODE_INT,
+    b_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # Hot path (once per linear per forward), so skip validation - callers feed
     # known-good tensors and Triton raises on real shape/dtype problems.
@@ -619,6 +1189,35 @@ def gemm_fxp_run(
     io_dtype = _TORCH_TO_TL_FLOAT[a.dtype]
     block_k = _BLOCK_K_BY_DTYPE[a.dtype]
     allow_tf32 = a.dtype == torch.float32
+    # An int8 weight selects the int8 path, so dispatch follows the operand rather
+    # than the config.
+    if b.dtype == torch.int8:
+        if b_scale is None:
+            raise ValueError("int8 weight requires its per-column scale")
+        # FXPR_INT8_LIMBS=2 doubles activation precision for a second matmul
+        if _int8_limbs() == 2:
+            qa, qa_lo, a_scale = quantise_activation_int8x2(a, block_k)
+        else:
+            qa, a_scale = quantise_activation_int8(a, block_k)
+            qa_lo = None
+        _gemm_int8_launch(qa, qa_lo, b, bias, c, a_scale, b_scale, M, N, K,
+                          io_dtype, num_sms=_device_sm_count(a.device))
+        return c
+
+    gpu_inv, bfp_limit = _gpu_invariant_params(a.dtype, block_k)
+    # b_scale is only meaningful alongside the integer-grid weight it came from,
+    # so it selects the prescaled path only while the invariant mode is on.
+    if gpu_inv:
+        a, a_scale = bfp_transform_activation(a, bfp_limit, block_k)
+        if b_scale is None:
+            # A weight that has not been through the load-time hook, e.g. in a
+            # probe. Transform a copy so the caller's tensor is left alone.
+            b, b_scale = bfp_transform_weight(b.clone())
+    # cold-path default; the hot path and split-K recompute it for their tile
+    fuse_grid = False
+    # Triton needs a real tensor for the pointer even when nothing reads it.
+    bs_tensor = b_scale if gpu_inv else c
+    as_tensor = a_scale if gpu_inv else c
 
     num_sms = _device_sm_count(a.device)
     target_programs = num_sms * _BLOCKS_PER_SM
@@ -627,6 +1226,7 @@ def gemm_fxp_run(
     # Tile counts under the split-K kernel's own tiling (_CFG_SPLITK), which is
     # what _resolve_split_k keys and clamps against.
     sk_block_m, sk_block_n, sk_group_size_m, sk_num_warps, sk_num_stages = _CFG_SPLITK
+    sk_fuse_grid = sk_block_m * sk_block_n <= _FUSE_GRID_MAX_TILE
     sk_num_pid_m = triton.cdiv(M, sk_block_m)
     sk_num_tiles_mn = sk_num_pid_m * triton.cdiv(N, sk_block_n)
     scratch_ints = target_programs * _TILE_M_MAX * _TILE_N_MAX
@@ -658,11 +1258,14 @@ def gemm_fxp_run(
                 a.stride(0), a.stride(1),
                 b.stride(0), b.stride(1),
                 c.stride(0), c.stride(1),
+                bs_tensor, as_tensor,
                 SCALE=scale, INV_SCALE=inv_scale,
                 QMIN=qmin, QMAX=qmax,
                 INT_DTYPE=tl_int_dtype, IO_DTYPE=io_dtype,
                 HAS_BIAS=has_bias, ALLOW_TF32=allow_tf32,
-                BLOCK_K=block_k, NUM_SMS=target_programs,
+                BLOCK_K=block_k, GPU_INV=gpu_inv, BFP_LIMIT=bfp_limit,
+                FUSE_GRID=fuse_grid,
+                NUM_SMS=target_programs,
             )
             picked = _extract_picked_config(m_bucket, N, K)
             if picked is not None:
@@ -674,6 +1277,7 @@ def gemm_fxp_run(
         # constexpr=target_programs so the stride is fixed and nothing recompiles.
         block_m = picked.kwargs["BLOCK_M"]
         block_n = picked.kwargs["BLOCK_N"]
+        fuse_grid = block_m * block_n <= _FUSE_GRID_MAX_TILE
         num_tiles_mn = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
         grid_size = min(target_programs, num_tiles_mn)
         _gemm_kernel[(grid_size,)](
@@ -682,12 +1286,14 @@ def gemm_fxp_run(
             a.stride(0), a.stride(1),
             b.stride(0), b.stride(1),
             c.stride(0), c.stride(1),
+            bs_tensor, as_tensor,
             SCALE=scale, INV_SCALE=inv_scale,
             QMIN=qmin, QMAX=qmax,
             INT_DTYPE=tl_int_dtype, IO_DTYPE=io_dtype,
             HAS_BIAS=has_bias, ALLOW_TF32=allow_tf32,
             BLOCK_M=block_m, BLOCK_N=block_n,
-            BLOCK_K=block_k,
+            BLOCK_K=block_k, GPU_INV=gpu_inv, BFP_LIMIT=bfp_limit,
+            FUSE_GRID=fuse_grid,
             GROUP_SIZE_M=picked.kwargs["GROUP_SIZE_M"],
             NUM_SMS=target_programs,
             num_warps=picked.num_warps,
@@ -727,6 +1333,8 @@ def gemm_fxp_run(
         c_int.stride(1),
         c.stride(0),
         c.stride(1),
+        bs_tensor,
+        as_tensor,
         num_k_tiles,
         SCALE=scale,
         INV_SCALE=inv_scale,
@@ -738,7 +1346,8 @@ def gemm_fxp_run(
         ALLOW_TF32=allow_tf32,
         BLOCK_M=sk_block_m,
         BLOCK_N=sk_block_n,
-        BLOCK_K=block_k,
+        BLOCK_K=block_k, GPU_INV=gpu_inv, BFP_LIMIT=bfp_limit,
+        FUSE_GRID=sk_fuse_grid,
         GROUP_SIZE_M=sk_group_size_m,
         SPLIT_K=split_k,
         # NUM_SMS is the persistent loop stride (constexpr); keep it at
@@ -769,6 +1378,7 @@ def autotune_split_k(
     int_bits: int,
     frac_bits: int,
     acc_mode: int = ACC_MODE_INT,
+    b_scale: torch.Tensor | None = None,
 ) -> int:
     """Time persistent vs two-way split for this (K, N) weight at each split-K
     row-tile count and cache the faster one in _SPLITK_CHOICE. Call from warmup
@@ -806,7 +1416,8 @@ def autotune_split_k(
                 _SPLITK_FORCE = force
                 for _ in range(_AUTOTUNE_WARMUP):   # settle and JIT, discarded
                     gemm_fxp_run(
-                        a, weight_native, None, int_bits, frac_bits, acc_mode
+                        a, weight_native, None, int_bits, frac_bits, acc_mode,
+                        b_scale,
                     )
                 torch.cuda.synchronize(device)
                 per_call = []
@@ -814,7 +1425,8 @@ def autotune_split_k(
                     start.record()
                     for _ in range(_AUTOTUNE_ITERS):
                         gemm_fxp_run(
-                            a, weight_native, None, int_bits, frac_bits, acc_mode
+                            a, weight_native, None, int_bits, frac_bits, acc_mode,
+                            b_scale,
                         )
                     end.record()
                     end.synchronize()

@@ -51,10 +51,11 @@ deterministic out of the box.
 | -------------------------------- | ------- | ------------- | ------ |
 | `FXPR_ACC_TYPE`                  | `int`   | `int`/`float` | Accumulator strategy. `int` sums quantised partials in integer registers. `float` sums them on the fp32 integer grid (mantissa-as-int): partials are rounded onto the grid and added in plain fp32, which is exact -- and therefore order-free -- while sums stay in budget. |
 | `FXPR_INT_BITS`                  | `32`    | `16`/`32`/`64`| Width of the integer accumulator. Ignored (capped to `24`, the fp32 significand) when `FXPR_ACC_TYPE=float`. |
-| `FXPR_FRAC_BITS`                 | `16`    | `8`/`16`/`32` | Fractional bits in the Q-format. More bits trade dynamic range for finer resolution. Must stay below `FXPR_INT_BITS` (below 24 in float mode). |
+| `FXPR_FRAC_BITS`                 | `16` (int) / `8` (float) | `8`/`16`/`32` | Fractional bits in the Q-format. More bits trade dynamic range for finer resolution. Must stay below `FXPR_INT_BITS` (below 24 in float mode). |
 | `FXPR_DISABLE_RMS_NORM`          | unset   | `1`           | Skip the `DeterministicRMSNorm` patch and keep vLLM's stock RMSNorm. |
 | `FXPR_DISABLE_LM_HEAD`           | unset   | `1`           | Skip the fixed-point LM-head matmul. |
 | `FXPR_DISABLE_ATTENTION_WARMUP`  | unset   | `1`           | Skip autotuning warmup for the attention kernels. |
+| `FXPR_ENABLE_ATTENTION_AUTOTUNE` | unset   | `1`           | Opt in to measuring the attention launch config (`BLOCK_M`/`num_warps`/`num_stages`) per shape instead of using the fixed heuristic. |
 | `FXPR_DISABLE_GEMM_WARMUP`       | unset   | `1`           | Skip autotuning warmup for the GEMM kernels. |
 | `FXPR_DISABLE_RMS_NORM_WARMUP`   | unset   | `1`           | Skip autotuning warmup for the RMSNorm kernels. |
 
@@ -68,9 +69,9 @@ bits + `f` fractional bits, so the representable range is `+-2^(22 - f)` in the
 original units (each partial clamps there deterministically). The accumulated
 sum must additionally stay under `2^(23 - f)`; past that fp32 adds start
 rounding and batch invariance silently degrades rather than saturating, so size
-`FXPR_FRAC_BITS` for the largest full reduction. The default `16` leaves only
-`+-64` of range -- for real models `FXPR_FRAC_BITS=8` (range `+-16K`) is the
-validated setting, and attention needs `f + log2(max_ctx) <= 22`. The payoff of
+`FXPR_FRAC_BITS` for the largest full reduction. Float mode therefore defaults
+to `FXPR_FRAC_BITS=8` (range `+-16K`, the validated setting; `16` would leave
+only `+-64`), and attention needs `f + log2(max_ctx) <= 22`. The payoff of
 float mode is that no integer path is needed anywhere: split-K and split-KV
 combine with plain fp32 atomic adds (exact on grid values), and the inner loops
 skip the int/float conversions.

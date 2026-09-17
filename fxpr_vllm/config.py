@@ -4,6 +4,9 @@ from dataclasses import dataclass
 
 DEFAULT_FXP_INT_BITS = 32
 DEFAULT_FXP_FRAC_BITS = 16
+# Float mode's 24-bit grid leaves only +-64 of range at f=16, so it defaults to
+# f=8 (+-16K). An explicit FXPR_FRAC_BITS still wins.
+DEFAULT_FLOAT_FRAC_BITS = 8
 
 # Accumulator strategy. INT quantises partials to integers and sums in
 # int16/32/64. FLOAT quantises onto the fp32 integer grid (mantissa-as-int) and
@@ -40,6 +43,8 @@ class FxpRuntimeConfig:
     enable_rms_norm: bool = True
     enable_lm_head: bool = True
     disable_attention_warmup: bool = False
+    enable_attention_autotune: bool = False
+    gpu_invariance: bool = False
     disable_gemm_warmup: bool = False
     disable_rms_norm_warmup: bool = False
 
@@ -75,7 +80,10 @@ def load_runtime_config() -> FxpRuntimeConfig:
     # Storage width is 16/32/64, but frac_bits is free within that: any value in
     # [1, int_bits) works (need at least the sign bit). This is the accuracy vs
     # range knob.
-    frac_bits = _env_int("FXPR_FRAC_BITS", DEFAULT_FXP_FRAC_BITS)
+    default_frac = (
+        DEFAULT_FLOAT_FRAC_BITS if acc_mode == ACC_MODE_FLOAT else DEFAULT_FXP_FRAC_BITS
+    )
+    frac_bits = _env_int("FXPR_FRAC_BITS", default_frac)
     if not (1 <= frac_bits < int_bits):
         logger.warning(
             "Invalid FXPR_FRAC_BITS=%d; must be an integer in [1, %d) for "
@@ -83,9 +91,9 @@ def load_runtime_config() -> FxpRuntimeConfig:
             frac_bits,
             int_bits,
             int_bits,
-            DEFAULT_FXP_FRAC_BITS,
+            default_frac,
         )
-        frac_bits = DEFAULT_FXP_FRAC_BITS
+        frac_bits = default_frac
 
     return FxpRuntimeConfig(
         fxp_int_bits=int_bits,
@@ -94,6 +102,8 @@ def load_runtime_config() -> FxpRuntimeConfig:
         enable_rms_norm=not _env_flag("FXPR_DISABLE_RMS_NORM"),
         enable_lm_head=not _env_flag("FXPR_DISABLE_LM_HEAD"),
         disable_attention_warmup=_env_flag("FXPR_DISABLE_ATTENTION_WARMUP"),
+        enable_attention_autotune=_env_flag("FXPR_ENABLE_ATTENTION_AUTOTUNE"),
+        gpu_invariance=_env_flag("FXPR_GPU_INVARIANCE"),
         disable_gemm_warmup=_env_flag("FXPR_DISABLE_GEMM_WARMUP"),
         disable_rms_norm_warmup=_env_flag("FXPR_DISABLE_RMS_NORM_WARMUP"),
     )
